@@ -17,7 +17,11 @@ std::span<const std::byte> ReadHandle::bytes() const noexcept {
 CacheManager::CacheManager(std::size_t block_size, std::size_t block_count)
     : pool_(block_size, block_count) {}
 
-PutResult CacheManager::put(const std::string& key, std::span<const std::byte> page) {
+PutResult CacheManager::put(const std::string& key, std::span<const std::byte> page,
+                            std::string* evicted) {
+    if (evicted) {
+        evicted->clear();
+    }
     if (key.empty() || page.size() != pool_.block_size()) {
         return PutResult::invalid_page;
     }
@@ -34,6 +38,9 @@ PutResult CacheManager::put(const std::string& key, std::span<const std::byte> p
         });
         if (victim == lru_.rend()) {
             return PutResult::no_capacity;
+        }
+        if (evicted) {
+            *evicted = victim->key;
         }
         index_.erase(victim->key);
         lru_.erase(std::prev(victim.base()));  // Last owner returns the slot to our private pool.
@@ -58,6 +65,11 @@ ReadHandle CacheManager::get(const std::string& key) {
     const auto entry = found->second;
     lru_.splice(lru_.begin(), lru_, entry);
     return ReadHandle(entry->block, pool_.block_size());
+}
+
+bool CacheManager::contains(const std::string& key) {
+    std::lock_guard lock(mutex_);
+    return index_.contains(key);
 }
 
 }  // namespace kvcache

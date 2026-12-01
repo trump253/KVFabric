@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(KVFabric LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(Threads REQUIRED)
 find_package(Boost CONFIG REQUIRED)
 
@@ -40,4 +41,36 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_transport_test.py
         $<TARGET_FILE:kvfabric_server> $<TARGET_FILE:transport_test>)
     set_tests_properties(transport PROPERTIES TIMEOUT 40)
+endif()
+
+find_package(Protobuf REQUIRED)
+find_package(gRPC CONFIG REQUIRED)
+set(control_proto ${CMAKE_CURRENT_SOURCE_DIR}/proto/directory.proto)
+set(control_generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
+file(MAKE_DIRECTORY ${control_generated})
+add_custom_command(
+    OUTPUT ${control_generated}/directory.pb.cc ${control_generated}/directory.pb.h
+           ${control_generated}/directory.grpc.pb.cc ${control_generated}/directory.grpc.pb.h
+    COMMAND protobuf::protoc --proto_path=${CMAKE_CURRENT_SOURCE_DIR}/proto
+            --cpp_out=${control_generated} --grpc_out=${control_generated}
+            --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin> ${control_proto}
+    DEPENDS ${control_proto} protobuf::protoc gRPC::grpc_cpp_plugin)
+add_library(kvfabric_control STATIC ${control_generated}/directory.pb.cc ${control_generated}/directory.grpc.pb.cc)
+target_compile_features(kvfabric_control PUBLIC cxx_std_20)
+target_include_directories(kvfabric_control PUBLIC ${control_generated} src/master)
+target_link_libraries(kvfabric_control PUBLIC gRPC::grpc++ protobuf::libprotobuf Boost::headers)
+add_executable(kvfabric_master src/master/master.cpp)
+target_link_libraries(kvfabric_master PRIVATE kvfabric_control)
+target_sources(kvfabric_server PRIVATE src/server/node_control.cpp)
+target_link_libraries(kvfabric_server PRIVATE kvfabric_control)
+add_library(kvfabric_cluster STATIC src/client/cluster_client.cpp)
+target_include_directories(kvfabric_cluster PUBLIC include PRIVATE src/transport)
+target_link_libraries(kvfabric_cluster PUBLIC kvfabric_transport PRIVATE kvfabric_control)
+if(BUILD_TESTING)
+    add_executable(cluster_test tests/cluster_test.cpp)
+    target_link_libraries(cluster_test PRIVATE kvfabric_cluster kvfabric_control)
+    add_test(NAME cluster COMMAND Python3::Interpreter
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_transport_test.py --cluster
+        $<TARGET_FILE:kvfabric_master> $<TARGET_FILE:kvfabric_server> $<TARGET_FILE:cluster_test>)
+    set_tests_properties(cluster PROPERTIES TIMEOUT 45)
 endif()

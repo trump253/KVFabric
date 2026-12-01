@@ -1,0 +1,39 @@
+syntax = "proto3";
+package kvfabric.control;
+
+service Directory {
+  rpc Heartbeat(Node) returns (Ack);
+  rpc Locate(Query) returns (Routes);
+  rpc Update(Updates) returns (Decisions);
+}
+
+message Node {
+  string id = 1;
+  string incarnation = 2;
+  string address = 3;
+  uint32 port = 4;
+  uint64 slots = 5;
+  uint32 page_size = 6;
+}
+message Ack { bool ok = 1; }
+message Object { bytes key = 1; uint64 size = 2; }
+message Query {
+  // An empty writer requests published locations. A writer ID reserves slots.
+  string writer = 1;
+  repeated Object objects = 2;
+}
+enum State { MISS = 0; READY = 1; RESERVED = 2; FULL = 3; INVALID = 4; }
+message Location {
+  string node = 1;
+  string address = 2;
+  uint32 port = 3;
+  string ticket = 4;
+  uint32 page_size = 5;
+}
+message Route { State state = 1; repeated Location locations = 2; }
+message Routes { repeated Route rows = 1; }
+
+enum Action { READ = 0; WRITE = 1; COMMIT = 2; DROP = 3; }
+message Event { Action action = 1; string ticket = 2; uint64 size = 3; }
+message Updates { string node = 1; string incarnation = 2; repeated Event events = 3; }
+message Decisions { repeated bool ok = 1; repeated bool published = 2; }

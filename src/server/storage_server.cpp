@@ -1,5 +1,6 @@
 #include "kvcache/cache_manager.h"
 #include "protocol.h"
+#include "node_control.h"
 
 #include <boost/asio.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
@@ -7,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -41,43 +43,86 @@ struct ReplyPart {
     kvcache::ReadHandle page;
 };
 
+// A single batch is processed in order. All wire fields have been validated
+// before the first write, and node publication follows the local data copy.
+std::vector<ReplyPart> process_batch(const std::vector<wire::RequestItem>& items, wire::Op op,
+                                     kvcache::CacheManager& cache, kvcache::NodeControl* control,
+                                     std::size_t& reply_size) {
+    using namespace kvcache;
+    ctl::Decisions allowed;
+    ctl::Updates updates;
+    std::vector<std::pair<std::size_t,int>> commits;
+    if (control) {
+        auto checks = control->batch();
+        for (const auto& item : items)
+            NodeControl::event(checks, op == wire::Op::put ? ctl::WRITE : ctl::READ, item.key, item.data.size());
+        allowed = control->apply(checks);
+        updates = control->batch();
+    }
+    std::vector<ReplyPart> parts(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const std::string key(items[i].key);
+        auto& part = parts[i];
+        TransferStatus status = TransferStatus::miss;
+        if (control && !allowed.ok(static_cast<int>(i))) {
+            status = op == wire::Op::put ? TransferStatus::invalid_page : TransferStatus::miss;
+        } else if (op == wire::Op::put && control && allowed.published(static_cast<int>(i))) {
+            // A retry may acknowledge the original immutable page, never recreate
+            // an evicted version with bytes supplied later.
+            status = cache.contains(key) ? TransferStatus::already_present : TransferStatus::no_capacity;
+            if (status == TransferStatus::no_capacity) NodeControl::event(updates, ctl::DROP, key);
+        } else if (op == wire::Op::put) {
+            std::string victim;
+            status = put_status(cache.put(key, items[i].data, &victim));
+            if (control) {
+                if (!victim.empty()) NodeControl::event(updates, ctl::DROP, victim);
+                if (status == TransferStatus::ok || status == TransferStatus::already_present) {
+                    commits.emplace_back(i, updates.events_size());
+                    NodeControl::event(updates, ctl::COMMIT, key);
+                } else NodeControl::event(updates, ctl::DROP, key);
+            }
+        } else if (op == wire::Op::exists) {
+            status = cache.contains(key) ? TransferStatus::ok : TransferStatus::miss;
+        } else {
+            auto page = cache.get(key);
+            if (page) {
+                if (page.bytes().size() > wire::max_body - reply_size) {
+                    status = TransferStatus::too_large;
+                } else {
+                    reply_size += page.bytes().size();
+                    part.page = std::move(page);
+                    status = TransferStatus::ok;
+                }
+            }
+        }
+        if (control && status == TransferStatus::miss && allowed.ok(static_cast<int>(i)))
+            NodeControl::event(updates, ctl::DROP, key);
+        part.prefix = wire::item_prefix(static_cast<std::uint32_t>(status),
+                                        static_cast<std::uint32_t>(part.page.bytes().size()));
+    }
+    if (control) {
+        auto results = control->apply(updates);
+        for (auto [index, event] : commits)
+            if (!results.ok(event))
+                parts[index].prefix = wire::item_prefix(static_cast<std::uint32_t>(TransferStatus::no_capacity), 0);
+    }
+    return parts;
+}
+
 asio::awaitable<void> serve(tcp::socket socket, kvcache::CacheManager& cache,
-                            std::chrono::milliseconds timeout) {
+                            std::chrono::milliseconds timeout, kvcache::NodeControl* control) {
     TimedStream stream(std::move(socket));
     for (;;) {
-        // One absolute deadline covers the header, body and entire response.
         stream.expires_after(timeout);
         wire::HeaderBytes header_bytes;
         co_await asio::async_read(stream, asio::buffer(header_bytes), asio::use_awaitable);
         auto header = wire::decode_header(header_bytes, false);
-        std::vector<ReplyPart> parts(header.count);
+        std::vector<ReplyPart> parts;
         std::size_t reply_size = header.count * sizeof(wire::ItemPrefix);
         {
             std::vector<std::byte> body(header.body_size);
             co_await asio::async_read(stream, asio::buffer(body), asio::use_awaitable);
-            const auto items = wire::decode_request(header, body);
-            for (std::size_t i = 0; i < items.size(); ++i) {
-                const std::string key(items[i].key);
-                auto& part = parts[i];
-                TransferStatus status;
-                if (header.op == wire::Op::put) {
-                    status = put_status(cache.put(key, items[i].data));
-                } else {
-                    auto page = cache.get(key);
-                    status = page ? TransferStatus::ok : TransferStatus::miss;
-                    if (header.op == wire::Op::get && page) {
-                        const auto size = page.bytes().size();
-                        if (size > wire::max_body - reply_size) {
-                            status = TransferStatus::too_large;
-                        } else {
-                            reply_size += size;
-                            part.page = std::move(page);
-                        }
-                    }
-                }
-                part.prefix = wire::item_prefix(static_cast<std::uint32_t>(status),
-                                                static_cast<std::uint32_t>(part.page.bytes().size()));
-            }
+            parts = process_batch(wire::decode_request(header, body), header.op, cache, control, reply_size);
         }
 
         header.body_size = static_cast<std::uint32_t>(reply_size);
@@ -98,14 +143,15 @@ asio::awaitable<void> serve(tcp::socket socket, kvcache::CacheManager& cache,
 }
 
 asio::awaitable<void> accept_clients(tcp::acceptor& acceptor, kvcache::CacheManager& cache,
-                                     std::chrono::milliseconds timeout, std::size_t& active) {
+                                     std::chrono::milliseconds timeout, std::size_t& active,
+                                     kvcache::NodeControl* control) {
     for (;;) {
         auto socket = co_await acceptor.async_accept(asio::use_awaitable);
         if (active == max_connections) {
             continue;  // The accepted socket closes as it leaves this iteration.
         }
         ++active;
-        asio::co_spawn(acceptor.get_executor(), serve(std::move(socket), cache, timeout),
+        asio::co_spawn(acceptor.get_executor(), serve(std::move(socket), cache, timeout, control),
             [&active](std::exception_ptr error) {
                 --active;
                 if (error) {
@@ -137,6 +183,19 @@ std::size_t number(std::string_view text, std::size_t minimum, std::size_t maxim
 
 int main(int argc, char** argv) {
     try {
+        std::string master = std::getenv("KVFABRIC_MASTER") ? std::getenv("KVFABRIC_MASTER") : "";
+        std::string node = std::getenv("KVFABRIC_NODE_ID") ? std::getenv("KVFABRIC_NODE_ID") : "";
+        int positional = 1;
+        while (positional < argc && !std::string_view(argv[positional]).starts_with("--")) ++positional;
+        for (int i = positional; i < argc; i += 2) {
+            if (i + 1 == argc) throw std::invalid_argument("missing option value");
+            const std::string_view option(argv[i]);
+            if (option == "--master") master = argv[i + 1];
+            else if (option == "--node") node = argv[i + 1];
+            else throw std::invalid_argument("unknown option: " + std::string(option));
+        }
+        if (master.empty() != node.empty()) throw std::invalid_argument("provide both --master and --node");
+        argc = positional;
         if (argc > 6) {
             throw std::invalid_argument("usage: kvfabric_server [address [port [block_size [block_count [timeout_ms]]]]]");
         }
@@ -150,9 +209,16 @@ int main(int argc, char** argv) {
         std::size_t active = 0;
         asio::io_context io(1);
         tcp::acceptor acceptor(io, {address, static_cast<unsigned short>(port)});
+        std::unique_ptr<kvcache::NodeControl> control;
+        if (!master.empty()) {
+            if (block_size > wire::max_body - 8 - 36) throw std::invalid_argument("page exceeds cluster frame limit");
+            if (address.is_unspecified()) throw std::invalid_argument("cluster nodes require a reachable numeric address");
+            control = std::make_unique<kvcache::NodeControl>(master, node, address.to_string(),
+                        acceptor.local_endpoint().port(), block_size, count);
+        }
         asio::signal_set signals(io, SIGINT, SIGTERM);
         signals.async_wait([&io](auto, int) { io.stop(); });
-        asio::co_spawn(io, accept_clients(acceptor, cache, std::chrono::milliseconds(timeout_ms), active),
+        asio::co_spawn(io, accept_clients(acceptor, cache, std::chrono::milliseconds(timeout_ms), active, control.get()),
             [&io](std::exception_ptr error) {
                 if (error) std::rethrow_exception(error);
                 io.stop();

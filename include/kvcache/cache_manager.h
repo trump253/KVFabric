@@ -34,8 +34,10 @@ public:
     CacheManager(std::size_t block_size, std::size_t block_count);
 
     // Immutable keys. A retry of a published key preserves the original page.
-    [[nodiscard]] PutResult put(const std::string& key, std::span<const std::byte> page);
+    [[nodiscard]] PutResult put(const std::string& key, std::span<const std::byte> page,
+                                std::string* evicted = nullptr);
     [[nodiscard]] ReadHandle get(const std::string& key);
+    [[nodiscard]] bool contains(const std::string& key);
 
 private:
     struct Entry {

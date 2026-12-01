@@ -1,0 +1,126 @@
+#include "kvcache/cluster_client.h"
+#include "control_rpc.h"
+#include "protocol.h"
+
+#include <algorithm>
+#include <mutex>
+#include <unordered_map>
+
+namespace kvcache {
+namespace {
+
+struct Job {
+    std::size_t index;
+    ctl::Location location;
+};
+
+}  // namespace
+
+struct ClusterClient::Session {
+    explicit Session(const std::string& endpoint) : stub(directory_stub(endpoint)) {}
+
+    std::shared_ptr<TcpClient> connection(const ctl::Location& location) {
+        const std::string endpoint = location.address() + ":" + std::to_string(location.port());
+        std::lock_guard lock(mutex);
+        auto& client = clients[endpoint];
+        if (!client) client = std::make_shared<TcpClient>(location.address(), location.port());
+        return client;
+    }
+
+    std::vector<PageResult> run(wire::Op op, std::span<const PutPage> pages,
+                                std::span<const std::string> keys) {
+        const bool put = op == wire::Op::put;
+        const auto size = put ? pages.size() : keys.size();
+        const auto& writer = writer_id;
+        std::vector<PageResult> results(size, {TransferStatus::miss, {}});
+        for (std::size_t base = 0; base < size; base += wire::max_items) {
+            const auto count = std::min(wire::max_items, size - base);
+            ctl::Query query;
+            if (put) query.set_writer(writer);
+            for (std::size_t i = base; i < base + count; ++i) {
+                auto* object = query.add_objects();
+                const auto& key = put ? pages[i].key : keys[i];
+                // Leave an invalid key empty instead of sending an unbounded string.
+                if (key.size() <= wire::max_key) object->set_key(key);
+                if (put) object->set_size(pages[i].data.size());
+            }
+            ctl::Routes routes;
+            call_rpc(*stub, &ctl::Directory::Stub::Locate, query, routes);
+            if (routes.rows_size() != static_cast<int>(count)) throw std::runtime_error("incomplete directory response");
+            std::unordered_map<std::string, std::vector<Job>> nodes;
+            for (std::size_t j = 0; j < count; ++j) {
+                const auto& row = routes.rows(static_cast<int>(j));
+                auto& result = results[base + j];
+                if (row.state() == ctl::FULL) result.status = TransferStatus::no_capacity;
+                else if (row.state() == ctl::INVALID) result.status = TransferStatus::invalid_page;
+                else if (row.state() == ctl::READY && put) result.status = TransferStatus::already_present;
+                else if (row.locations_size()) {
+                    const auto& loc = row.locations(0);
+                    nodes[loc.node()].push_back({base + j, loc});
+                }
+            }
+            for (auto& [node, jobs] : nodes) {
+                auto client = connection(jobs.front().location);
+                for (std::size_t first = 0; first < jobs.size();) {
+                    std::vector<std::string> tickets;
+                    std::vector<PutPage> writes;
+                    std::size_t request_size = 0, reply_size = 0;
+                    auto end = first;
+                    for (; end < jobs.size(); ++end) {
+                        const auto& job = jobs[end];
+                        const auto& ticket = job.location.ticket();
+                        const auto request_bytes = 8 + ticket.size() + (put ? pages[job.index].data.size() : 0);
+                        const auto reply_bytes = 8u + (op == wire::Op::get ? job.location.page_size() : 0u);
+                        if (request_bytes > wire::max_body - request_size || reply_bytes > wire::max_body - reply_size) break;
+                        request_size += request_bytes;
+                        reply_size += reply_bytes;
+                        tickets.push_back(ticket);
+                        if (put) writes.push_back({ticket, pages[job.index].data});
+                    }
+                    if (end == first) {
+                        results[jobs[first++].index].status = TransferStatus::too_large;
+                        continue;
+                    }
+                    try {
+                        std::vector<PageResult> batch;
+                        if (put) batch = client->put(writes);
+                        else if (op == wire::Op::get) batch = client->get(tickets);
+                        else batch = client->exists(tickets);
+                        for (auto i = first; i < end; ++i) {
+                            auto& result = results[jobs[i].index];
+                            result = std::move(batch[i-first]);
+                            if (op == wire::Op::get && result.status == TransferStatus::too_large) {
+                                result = std::move(client->get(std::span(tickets).subspan(i-first, 1)).front());
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        // A failed read is a cache miss; a timed-out write has an unknown outcome.
+                        for (auto i = first; i < end; ++i)
+                            results[jobs[i].index] = {put ? TransferStatus::no_capacity : TransferStatus::miss, {}};
+                    }
+                    first = end;
+                }
+            }
+        }
+        return results;
+    }
+
+    std::unique_ptr<ctl::Directory::Stub> stub;
+    const std::string writer_id = unique_id();
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<TcpClient>> clients;
+};
+
+ClusterClient::ClusterClient(std::string endpoint) : session_(std::make_unique<Session>(endpoint)) {}
+ClusterClient::~ClusterClient() = default;
+
+std::vector<PageResult> ClusterClient::put(std::span<const PutPage> pages) {
+    return session_->run(wire::Op::put, pages, {});
+}
+std::vector<PageResult> ClusterClient::get(std::span<const std::string> keys) {
+    return session_->run(wire::Op::get, {}, keys);
+}
+std::vector<PageResult> ClusterClient::exists(std::span<const std::string> keys) {
+    return session_->run(wire::Op::exists, {}, keys);
+}
+}  // namespace kvcache
