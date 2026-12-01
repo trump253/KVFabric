@@ -34,6 +34,11 @@ struct BlockPool::State {
     // The shared pointer returned to callers points into storage, but owns this
     // lease. The free list was sized at startup, so returning a slot cannot allocate.
     struct Lease {
+        Lease(std::shared_ptr<State> owner, std::size_t index)
+            : pool(std::move(owner)), slot(index) {}
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+
         std::shared_ptr<State> pool;
         std::size_t slot;
 

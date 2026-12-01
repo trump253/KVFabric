@@ -2,13 +2,15 @@
 
 KVFabric 的目标是为 SGLang HiCache 提供跨推理实例共享的 L3 KV Page 存储。目标架构由单 Master 和多个 Storage Server 组成。客户端通过 gRPC 向 Master 申请位置或查询目录，通过异步 TCP 与持有该页的节点交换数据。开发顺序、长期约定和各阶段验收条件见[《KVFabric 开发指南》](KVFabric-开发指南.md)。
 
-## 快速构建
+## 构建与运行
 
-在仓库根目录运行以下命令。M0 用实际的固定块内存池编译 C++20 静态库 `kvfabric_storage`，本阶段只需要 CPU 工具链。
+M0/M1 已完成。在仓库根目录用 C++20 工具链构建静态库 `kvfabric_storage`，再运行单进程存储测试。所有依赖来自 C++ 标准库和系统线程库。
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build build
+ctest --test-dir build --output-on-failure
+./build/storage_test
 ```
 
 ## M0 环境与依赖
@@ -22,13 +24,31 @@ cmake --build build
 | 工作区 | `/root/KVFabric` 是独立项目目录，与 `/workspace` 同处容器 overlay，可用约 260 GiB |
 | 挂载存储 | `/opt/data/private` 是可写 NFS 挂载，卷可用约 102 TiB。个人配额及数据保留期有待确认 |
 
-依赖随模块引入。M2 的 Boost.Asio 采用 Ubuntu 的 Boost 1.83 候选包，M3 的控制平面候选为 gRPC 1.51.1 和 Protobuf 3.21.12。M4 的 Python 绑定候选为 pybind11 2.11.1。SGLang 将使用与既有 vLLM 隔离的 Python 环境。`v0.5.19-cu129` 是待验证候选，待该驱动上完成 GPU 小模型推理再固定版本。
+依赖随模块引入。M2 的 Boost.Asio 采用 Ubuntu 的 Boost 1.83 候选包，M3 的控制平面候选为 gRPC 1.51.1 和 Protobuf 3.21.12。M4 的 Python 绑定候选为 pybind11 2.11.1。既有 vLLM 环境维持原配置，SGLang 将使用独立环境。`v0.5.19-cu129` 是待验证候选，待该驱动上完成 GPU 小模型推理再固定版本。[SGLang 安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
 
 ### M0 复盘问题
 
 1. 一次跨节点的 KV Page 读取，哪些字节经过 Master，哪些字节直接从存储节点返回？
 2. 如何用快速构建命令确认纯 CPU 的 Storage Server 核心可独立编译？
 3. 容器重建后，哪些项目文件可以从同一 Git remote 恢复，哪些需要在目标机重新生成？
+
+## M1 源码导读
+
+一次读写沿着 `CacheManager::put → BlockPool::try_acquire → 整页复制 → 索引发布 → CacheManager::get → ReadHandle` 完成。
+
+1. **分槽。** 构造内存池时检查尺寸和乘法溢出，一次分配 `block_size × block_count` 字节。空闲栈保存槽号，槽号乘页长得到偏移。每次取槽创建一个共享的 Lease，最后一个所有者释放时把槽号压回栈。这个容量只计算页数据，槽号、key、索引和引用计数另外占用内存。[BlockPool](src/memory/block_pool.cpp)
+2. **写入和发布。** `put` 接受非空 key 和恰好一页的字节。锁覆盖查重、选槽、复制和索引发布，读者只能取得整页。相同 key 以首次成功写入为准，重复写返回 `already_present` 并保留原内容和 LRU 顺序。业务层负责让 key 唯一标识内容及布局。[CacheManager::put](src/storage/cache_manager.cpp)
+3. **读取和回收。** 索引指向 LRU 链表节点。`get` 命中时把节点移到表头，交给调用方一个可复制的只读句柄。池满时从表尾跳过被读者持有的页，淘汰第一个只由缓存持有的页。全部被持有时返回 `no_capacity`，调用方可以在读者释放后重试。即使管理器已析构，只要读者继续持有句柄，从它取得的 `span` 就有效。[ReadHandle 和接口](include/kvcache/cache_manager.h)
+
+M1 用一把缓存锁保持索引与 LRU 一致。单页复制期间，同一管理器的其他查找或写入会等待。若池满且有许多在读页，选槽最坏需要扫描整条 LRU。后续 TCP 传输持有读句柄直至发送完成，再用实测负载判断锁竞争。
+
+**实际验证（2026-12-01）。** GCC 13.3 Release 构建通过，CTest 为 `1/1`。同一个入口测试了池耗尽与归还、非法长度和重复写入的处理、LRU 与读句柄保活，以及四线程争写同一 4 KiB 页。争写检查恰好一次 `stored`、三次 `already_present`，并逐字节核对各读者获得胜者的数据。Debug 分别用 ASan + UBSan 和 TSan 运行同一测试，均通过。[核心测试](tests/storage_test.cpp)
+
+### M1 复盘问题
+
+1. 查重、复制和索引发布分别发生在哪里？相同 key 的两个并发写者各会看到什么结果？
+2. 为什么只保存 `read.bytes()` 到异步回调会有风险？应该由谁把句柄保留到发送完成？
+3. 两个槽依次写入 A、B，客户端仍持有 A，再写 C 会淘汰谁？如果 B 也有人读，写者如何得知并重试？
 
 ## 参考源码与归属
 
@@ -40,4 +60,4 @@ M0/M1 的 C++ 代码独立实现。以下链接固定本次阅读的提交，便
 | Mooncake Store · `e891e3e` · Apache-2.0 | 分配器返回拥有缓冲区的句柄，析构时由存活的分配器回收空间。客户端向 Master 申请副本位置，完成写入后提交结果。M1 借鉴句柄回收和写完再发布的顺序。[AllocatedBuffer 析构](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/allocator.cpp#L98-L106) · [分配与回收](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/allocator.cpp#L313-L348) · [Client::Put](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/client_service.cpp#L2117-L2227) |
 | nano-mooncake · `ea051a5` | StoreClient 演示申请位置、传输和提交的调用链。原型的 BumpAllocator 只增长偏移，KVFabric 通过空闲表循环使用槽位。该提交源码树未见许可证，仅参考设计。[StoreClient.put](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/mooncake_store.py#L234-L271) · [BumpAllocator](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/mooncake_store.py#L70-L87) |
 | InfiniStore · `e572c19` · Apache-2.0 | MemoryPool 按固定块从连续地址空间计算数据地址。服务端保活在途缓冲区，完成回调再更新 key 索引及 LRU。M1 采用固定页寻址与延迟发布。[MemoryPool](https://github.com/bytedance/InfiniStore/blob/e572c198da4dc2268b664353f3d8336a20fa9420/src/mempool.cpp#L55-L111) · [PTR 生命周期](https://github.com/bytedance/InfiniStore/blob/e572c198da4dc2268b664353f3d8336a20fa9420/src/infinistore.h#L23-L40) · [完成处理](https://github.com/bytedance/InfiniStore/blob/e572c198da4dc2268b664353f3d8336a20fa9420/src/infinistore.cpp#L405-L424) |
-| LMCache · `219a29e` · Apache-2.0 | MemoryObj 同时检查引用数和 pin 数来决定何时归还内存。M1 的只读句柄把使用期间的保活表达为 RAII 生命周期。[ref_count 与 pin](https://github.com/LMCache/LMCache/blob/219a29ea38082dba09ae2d20be1c847be34f1e1c/lmcache/v1/memory_management.py#L397-L446) |
+| LMCache · `219a29e` · Apache-2.0 | MemoryObj 同时检查引用数和 pin 数来决定何时归还内存。M1 的只读句柄把使用期间的保活表达为 RAII 生命周期。[ref_count 与 pin](https://github.com/LMCache/LMCache/blob/219a29ea38082dba09ae2d20be1c847be34f1e1c/lmcache/v1/memory_management.py#L397-L446) · [淘汰条件](https://github.com/LMCache/LMCache/blob/219a29ea38082dba09ae2d20be1c847be34f1e1c/lmcache/v1/memory_management.py#L521-L531) |
