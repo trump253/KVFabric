@@ -1,6 +1,8 @@
 #pragma once
 
 #include "control_rpc.h"
+#include "kvcache/cache_manager.h"
+#include <future>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -12,7 +14,7 @@ namespace kvcache {
 class NodeControl {
 public:
     NodeControl(const std::string& endpoint, std::string id, std::string address,
-                unsigned port, std::size_t page_size, std::size_t slots);
+                unsigned port, std::size_t page_size, std::size_t slots, CacheManager& cache);
     ctl::Updates batch() const;
     ctl::Decisions apply(const ctl::Updates& request);
     static void event(ctl::Updates& batch, ctl::Action action, std::string_view ticket,
@@ -23,6 +25,8 @@ private:
     ctl::Node node_;
     std::mutex drop_mutex_;
     std::set<std::string> pending_drops_;
+    CacheManager& cache_;
+    std::future<void> copy_task_;
     std::jthread monitor_;
 };
 

@@ -12,6 +12,7 @@ namespace {
 struct Job {
     std::size_t index;
     ctl::Location location;
+    ctl::Location fallback;
 };
 
 }  // namespace
@@ -38,6 +39,7 @@ struct ClusterClient::Session {
             const auto count = std::min(wire::max_items, size - base);
             ctl::Query query;
             if (put) query.set_writer(writer);
+            query.set_reading_pages(op == wire::Op::get);
             for (std::size_t i = base; i < base + count; ++i) {
                 auto* object = query.add_objects();
                 const auto& key = put ? pages[i].key : keys[i];
@@ -57,7 +59,8 @@ struct ClusterClient::Session {
                 else if (row.state() == ctl::READY && put) result.status = TransferStatus::already_present;
                 else if (row.locations_size()) {
                     const auto& loc = row.locations(0);
-                    nodes[loc.node()].push_back({base + j, loc});
+                    nodes[loc.node()].push_back({base + j, loc, row.locations_size() > 1
+                        ? row.locations(1) : ctl::Location{}});
                 }
             }
             for (auto& [node, jobs] : nodes) {
@@ -104,6 +107,25 @@ struct ClusterClient::Session {
                         // A failed read is a cache miss; a timed-out write has an unknown outcome.
                         for (auto i = first; i < end; ++i)
                             results[jobs[i].index] = {put ? TransferStatus::no_capacity : TransferStatus::miss, {}};
+                    }
+                    if (!put) {
+                        for (auto i = first; i < end; ++i) {
+                            auto& result = results[jobs[i].index];
+                            const auto& spare = jobs[i].fallback;
+                            if (result.status == TransferStatus::ok || spare.ticket().empty()) continue;
+                            try {
+                                const std::span key(&spare.ticket(), 1);
+                                auto alternate = connection(spare);
+                                if (!dst.empty()) {
+                                    result.status = alternate->get_into(key, dst.subspan(jobs[i].index, 1)).front();
+                                } else {
+                                    auto reply = op == wire::Op::get ? alternate->get(key) : alternate->exists(key);
+                                    result = std::move(reply.front());
+                                }
+                            } catch (const std::exception&) {
+                                result = {TransferStatus::miss, {}};
+                            }
+                        }
                     }
                     first = end;
                 }

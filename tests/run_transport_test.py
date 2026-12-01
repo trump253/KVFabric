@@ -52,17 +52,22 @@ def listening(command, env=None):
         proc.stdout.close()
 
 
-def cluster(master, server, test):
+def cluster(master, server, test, hot=False):
     with ExitStack() as stack:
-        _, port = stack.enter_context(listening([master, "127.0.0.1:0", "1000"]))
+        _, port = stack.enter_context(listening([master, "127.0.0.1:0", "1000", str(3 if hot else 0)]))
         endpoint = f"127.0.0.1:{port}"
         nodes = []
         for node, slots in (("a", 32), ("b", 64)):
             proc, _ = stack.enter_context(listening(
                 [server, "127.0.0.1", "0", "256", str(slots), "--master", endpoint, "--node", node]))
             nodes.append(proc)
-        subprocess.run([test, endpoint, str(nodes[0].pid)], check=True, timeout=25)
+        args = [test, endpoint, str(nodes[0].pid)]
+        if hot:
+            args.append(str(nodes[1].pid))
+        subprocess.run(args, check=True, timeout=25)
 
+        if hot:
+            return
         # A distinct page size routes this scenario to the tiered node.
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, KVFABRIC_SSD_DIR=directory, KVFABRIC_SSD_SLOTS="2")
@@ -74,6 +79,7 @@ def cluster(master, server, test):
 if __name__ == "__main__":
     if sys.argv[1] == "--cluster":
         cluster(*sys.argv[2:])
+        cluster(*sys.argv[2:], hot=True)
         sys.exit(0)
     server_exe, test_exe = sys.argv[1:]
     run(server_exe, test_exe, 4096, 16, 1000)

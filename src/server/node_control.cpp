@@ -1,11 +1,12 @@
 #include "node_control.h"
+#include "kvcache/tcp_client.h"
 #include <iostream>
 
 namespace kvcache {
 
 NodeControl::NodeControl(const std::string& endpoint, std::string id, std::string address,
-                         unsigned port, std::size_t page_size, std::size_t slots)
-    : stub_(directory_stub(endpoint)) {
+                         unsigned port, std::size_t page_size, std::size_t slots, CacheManager& cache)
+    : stub_(directory_stub(endpoint)), cache_(cache) {
     node_.set_id(std::move(id));
     node_.set_incarnation(unique_id());
     node_.set_address(std::move(address));
@@ -24,9 +25,25 @@ NodeControl::NodeControl(const std::string& endpoint, std::string id, std::strin
 }
 
 void NodeControl::heartbeat() {
+    if (copy_task_.valid() && copy_task_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try { copy_task_.get(); }
+        catch (const std::exception& e) { std::cerr << "replica copy: " << e.what() << '\n'; }
+    }
+    auto heartbeat = node_;
+    heartbeat.set_accepts_copy(!copy_task_.valid());
     ctl::Ack response;
-    call_rpc(*stub_, &ctl::Directory::Stub::Heartbeat, node_, response);
+    call_rpc(*stub_, &ctl::Directory::Stub::Heartbeat, heartbeat, response);
     if (!response.ok()) throw std::runtime_error("node ID already has a live incarnation");
+    if (response.has_copy()) {
+        copy_task_ = std::async(std::launch::async, [this, plan = response.copy()] {
+            auto source = cache_.get(plan.source_ticket());
+            if (!source) return;  // The target reservation expires.
+            const auto& dst = plan.destination();
+            TcpClient target(dst.address(), dst.port(), std::chrono::seconds(2));
+            const PutPage page{dst.ticket(), source.bytes()};
+            (void)target.put(std::span(&page, 1));
+        });
+    }
     auto drops = batch();
     {
         std::lock_guard lock(drop_mutex_);

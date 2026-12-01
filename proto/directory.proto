@@ -14,13 +14,16 @@ message Node {
   uint32 port = 4;
   uint64 slots = 5;
   uint32 page_size = 6;
+  bool accepts_copy = 7;
 }
-message Ack { bool ok = 1; }
+message CopyPlan { string source_ticket = 1; Location destination = 2; }
+message Ack { bool ok = 1; CopyPlan copy = 2; }
 message Object { bytes key = 1; uint64 size = 2; }
 message Query {
   // An empty writer requests published locations. A writer ID reserves slots.
   string writer = 1;
   repeated Object objects = 2;
+  bool reading_pages = 3;
 }
 enum State { MISS = 0; READY = 1; RESERVED = 2; FULL = 3; INVALID = 4; }
 message Location {

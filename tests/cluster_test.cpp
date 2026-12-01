@@ -15,9 +15,10 @@ void check(bool ok, const char* message) {
 }
 
 ctl::Routes locate(ctl::Directory::Stub& directory, std::span<const std::string> keys,
-                   const std::string& writer = {}) {
+                   const std::string& writer = {}, bool reading = false) {
     ctl::Query request;
     request.set_writer(writer);
+    request.set_reading_pages(reading);
     for (const auto& key : keys) {
         auto* o = request.add_objects();
         o->set_key(key);
@@ -116,13 +117,58 @@ void cold(const std::string& endpoint) {
     check(client.get(std::span(keys).first(1))[0].data == values[0], "cold retry failed");
     std::cout << "cold: 1 hot + 2 cold; promotion, eviction notification and bounded reads passed\n";
 }
+
+void replicas(const std::string& endpoint, int pid_a, int pid_b) {
+    auto directory = directory_stub(endpoint);
+    ClusterClient client(endpoint);
+    const std::array keys{std::string("hot")};
+    const std::vector<std::byte> data(256, std::byte{97});
+    const std::array pages{PutPage{keys[0], data}};
+    check(client.put(pages)[0].status == TransferStatus::ok, "initial write failed");
+    for (int n = 0; n < 4; ++n) check(client.exists(keys)[0].status == TransferStatus::ok, "exists missed");
+    for (int n = 0; n < 2; ++n) check(client.get(keys)[0].data == data, "initial reads failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(260));
+    check(locate(*directory, keys).rows(0).locations_size() == 1, "copied before threshold");
+    check(client.get(keys)[0].data == data, "threshold read failed");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (locate(*directory, keys).rows(0).locations_size() == 1) {
+        check(std::chrono::steady_clock::now() < until, "no committed hot copy");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    std::array<int,2> selections{};
+    for (int n = 0; n < 8; ++n) {
+        auto row = locate(*directory, keys).rows(0);
+        check(row.locations_size() == 2 && row.locations(0).node() != row.locations(1).node(), "not on distinct nodes");
+        ++selections[row.locations(0).node() == "a" ? 0 : 1];
+        check(client.get(keys)[0].data == data, "rotated read differs");
+    }
+    check(selections[0] == 4 && selections[1] == 4, "unbalanced read selection");
+    const bool a_first = locate(*directory, keys).rows(0).locations(0).node() == "a";
+    check(kill(a_first ? pid_a : pid_b, SIGKILL) == 0, "cannot stop first replica");
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    check(locate(*directory, keys).rows(0).locations_size() == 2, "dead node already expired before fallback test");
+    std::vector<std::byte> target(data.size());
+    const std::array destinations{std::span(target)};
+    check(client.get_into(keys, destinations).front() == TransferStatus::ok && target == data,
+          "same-call fallback did not fill original destination");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
+    check(locate(*directory, keys).rows(0).locations_size() == 1, "lost survivor on expiry");
+    check(client.get(keys)[0].data == data, "survivor unreadable");
+    check(kill(a_first ? pid_b : pid_a, SIGKILL) == 0, "cannot stop last replica");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
+    check(locate(*directory, keys).rows(0).state() == ctl::MISS, "stale metadata after last replica");
+    std::cout << "hot replicas: threshold=3; GET first choice 4:4; fallback before lease expiry; "
+                 "one surviving copy then last-copy miss\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3) return 2;
-        if (std::string_view(argv[2]) == "cold") cold(argv[1]);
-        else run(argv[1], std::stoi(argv[2]));
+        if (argc == 3 && std::string_view(argv[2]) == "cold") cold(argv[1]);
+        else if (argc == 3) run(argv[1], std::stoi(argv[2]));
+        else if (argc == 4) replicas(argv[1], std::stoi(argv[2]), std::stoi(argv[3]));
+        else return 2;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;
     }

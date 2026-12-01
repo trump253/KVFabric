@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
             if (block_size > wire::max_body - 8 - 36) throw std::invalid_argument("page exceeds cluster frame limit");
             if (address.is_unspecified()) throw std::invalid_argument("cluster nodes require a reachable numeric address");
             control = std::make_unique<kvcache::NodeControl>(master, node, address.to_string(),
-                        acceptor.local_endpoint().port(), block_size, count + cold_slots);
+                        acceptor.local_endpoint().port(), block_size, count + cold_slots, cache);
         }
         // One serialized worker per tiered node keeps blocking file I/O off the network executor.
         std::unique_ptr<asio::thread_pool> workers;
