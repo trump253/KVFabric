@@ -47,6 +47,10 @@ PYTHON
 
 **学习顺序。** 先运行 `ctest --test-dir build -R 'storage|transport' -V`，在 `test_slow_reader` 中找到谁持有最后一个块句柄，再运行 `ctest --test-dir build -R cluster -V`。沿 M3 的 `Locate → TCP PUT → COMMIT` 解释 Master 在哪个时刻允许另一个客户端读取。最后对照 M4 的模型输出和 M6 的数据路径，区分页传输耗时和首 token 延迟。
 
+### Git 与多设备同步
+
+本机 `main` 的可携带快照放在私有 NFS 的 `/opt/data/private/kvfabric-snapshots/KVFabric.bundle`，包含 Git 历史。将 bundle 复制到另一台机器即可执行 `git clone -b main /path/to/KVFabric.bundle KVFabric`。后续配置团队远端后即可正常 push/pull。模型、Python 环境和编译产物按目标机本地环境准备。
+
 ### 独立存储节点
 
 要手动跑一次往返，在一个终端启动每页 4 字节、共两个槽位的节点。
