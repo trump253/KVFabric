@@ -30,17 +30,23 @@ ctest --test-dir build --output-on-failure
 | 工作区 | `/root/KVFabric` 是独立项目目录，与 `/workspace` 同处容器 overlay，可用约 260 GiB |
 | 挂载存储 | `/opt/data/private` 是可写 NFS 挂载，卷可用约 102 TiB。个人配额及数据保留期有待确认 |
 
-M2 的 Boost.Asio 采用 Ubuntu 的 Boost 1.83 候选包。M4 的 Python 绑定候选为 pybind11 2.11.1。既有 vLLM 环境维持原配置，SGLang 将使用独立环境。`v0.5.19-cu129` 是待验证候选，待该驱动上完成 GPU 小模型推理再固定版本。[SGLang 安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
-
-M3 的 C++ 控制平面已在本机安装 gRPC 1.51.1 和 Protobuf 3.21.12。在 Ubuntu 24.04 上用管理员权限安装开发库和代码生成器，再核对版本。
+M2 的普通 TCP 使用 Boost 1.83.0 的 Asio 头文件，已验证 CMake 目标 `Boost::headers` 和 `Threads::Threads`。M3 使用 gRPC C++ 1.51.1 和 Protobuf 3.21.12。在 Ubuntu 24.04 上用管理员权限安装这两阶段的开发库和代码生成器。
 
 ```sh
-apt-get install --no-install-recommends libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+apt-get install --no-install-recommends libboost-dev libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+dpkg -L libboost1.83-dev libgrpc++-dev libprotobuf-dev
 pkg-config --modversion grpc++ protobuf
 protoc --version
 ```
 
-2026-12-01 实测用 CMake 找到系统库，通过 `protoc` 和 `grpc_cpp_plugin` 从同一个 `.proto` 生成消息类和 RPC 桩。GCC 13.3 以 C++20 编译链接后，客户端通过本机回环 TCP 调用 `RoundTrip`，收到并核对了 `ack/KVFabric`。
+本机的 C++ 头文件分别在 `/usr/include/boost/`、`/usr/include/grpcpp/` 和 `/usr/include/google/protobuf/`。gRPC、Protobuf 共享库在 `/usr/lib/x86_64-linux-gnu/`，两个生成器在 `/usr/bin/`。
+
+**依赖验证（2026-12-01，本机 TCP 回环）。** GCC 13.3 / C++20，临时工程分别验证了传输和 RPC。
+
+- Asio 连续跑 3 轮，每轮 4 个客户端各复用一条连接。累计 48 个完整帧逐字节一致，覆盖 1 字节到 1 MiB 及拆分发送。另有 3 次发送方声明 128 字节、仅发送 19 字节就关闭写端，接收端均识别出不完整帧。
+- gRPC 用 `protoc` 和 `grpc_cpp_plugin` 从 `.proto` 生成 C++ 桩，客户端与服务端分进程运行。3 轮中每轮 8 个线程共享 channel，各发 32 次，累计 768/768 次响应的 ID 与二进制字段匹配。50 ms 截止时间均触发 `DEADLINE_EXCEEDED`，服务退出后使用原 channel 均返回 `UNAVAILABLE`。
+
+M4 需要 pybind11 和独立的 SGLang、PyTorch 及配套 GPU 内核环境。本机已有 Python 3.12 开发头文件。`v0.5.19-cu129` 是待验证的 SGLang 候选，待在现有驱动上跑通小模型再固定版本。M5 计划使用 Linux 的 `pread`/`pwrite` 实现 SSD 层。[SGLang 安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
 
 ### M0 复盘问题
 
