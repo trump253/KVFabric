@@ -1,4 +1,4 @@
-"""Two Qwen3.5 workers hand a batch-1 text generation request across KVFabric."""
+"""Run sequential batch-1 text requests through two Qwen3.5 workers and KVFabric."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
@@ -78,7 +78,7 @@ def restore(payload, config, shapes, device, model_dtype):
 
 def page_keys(rid, length):
     count = math.ceil(length / PAGE)
-    require(0 < count <= MAX_PAGES, "handoff exceeds dedicated storage capacity")
+    require(0 < count <= MAX_PAGES, "request exceeds supported page limit")
     return [f"pd/{rid}/{n}" for n in range(count)]
 
 
@@ -128,7 +128,50 @@ def continuation(model, first, cache, n, device):
     return tokens, timestamps
 
 
-def worker(role, args, endpoint, rid, conn):
+def prefill_request(conn, rid, ids, model, client, shapes, identity, args):
+    t0 = perf_counter()
+    token, cache = advance(model, ids)
+    baseline_first = perf_counter()
+    reference, times = continuation(model, token, cache, args.new_tokens, ids.device)
+    del cache
+    conn.send(("BASELINE", {"ids": reference, "ttft_ms": 1000*(baseline_first-t0),
+                            "itl_ms": intervals([baseline_first] + times)}))
+    require(receive(conn, "START") == rid, "stale prefill request")
+    token, cache = advance(model, ids)
+    first_at = perf_counter()
+    conn.send(("TOKEN", (token, first_at)))
+    payload = pack(cache, shapes)
+    copied = perf_counter()
+    manifest = publish(client, rid, payload)
+    manifest.update(model=identity, first=token, length=ids.size(1), tensors=len(shapes),
+                    pack_ms=1000*(copied-first_at), put_ms=1000*(perf_counter()-copied))
+    conn.send(("READY", manifest))
+    require(conn.poll(300), "timeout waiting for request acknowledgement")
+    reply, ack_rid = conn.recv()
+    require(reply in ("ACK", "NACK") and ack_rid == rid, "stale acknowledgement")
+    # The local cache and payload stay in this frame until the consumer responds.
+
+
+def decode_request(conn, rid, model, client, shapes, identity, device, args):
+    manifest = receive(conn, "READY")
+    require(manifest["model"] == identity and manifest["length"] == args.prompt_tokens,
+            "incompatible model or sequence length")
+    t0 = perf_counter()
+    payload = retrieve(client, manifest, rid)
+    fetched = perf_counter()
+    cache = restore(payload, model.config.text_config, shapes, device, model.dtype)
+    del payload
+    if device.startswith("cuda"):
+        import torch
+        torch.cuda.synchronize(device)
+    restored = perf_counter()
+    conn.send(("ACK", rid))
+    tokens, times = continuation(model, manifest["first"], cache, args.new_tokens, device)
+    conn.send(("DONE", {"ids": tokens, "times": times, "get_ms": 1000*(fetched-t0),
+                        "restore_ms": 1000*(restored-fetched)}))
+
+
+def worker(role, args, endpoint, conn):
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
     from kvfabric_native import ClusterClient
@@ -141,56 +184,32 @@ def worker(role, args, endpoint, rid, conn):
         model = Qwen3_5ForConditionalGeneration.from_pretrained(
             args.model, dtype=torch.bfloat16, attn_implementation="eager",
             local_files_only=True).to(device).eval()
-        config = model.config.text_config
         identity = model_identity(args.model)
-        shapes = schema(config, args.prompt_tokens)
+        shapes = schema(model.config.text_config, args.prompt_tokens)
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-        prompt = "Explain how a distributed cache separates metadata from tensor bytes. "
-        seq = tokenizer.encode(prompt, add_special_tokens=False)
-        ids = torch.tensor([(seq * math.ceil(args.prompt_tokens / len(seq)))[:args.prompt_tokens]], device=device)
         client = ClusterClient(endpoint)
+
+        def prompt_ids(text):
+            seq = tokenizer.encode(text, add_special_tokens=False)
+            require(seq, "prompt produced no tokens")
+            return torch.tensor([(seq * math.ceil(args.prompt_tokens / len(seq)))[:args.prompt_tokens]], device=device)
+
         with torch.inference_mode():
-            warm_id, warm_cache = advance(model, ids)
+            warm_id, warm_cache = advance(model, prompt_ids(args.prompt[0]))
             continuation(model, warm_id, warm_cache, 2, device)
             del warm_cache
-            if role == "P":
-                t0 = perf_counter()
-                token, cache = advance(model, ids)
-                baseline_first = perf_counter()
-                reference, times = continuation(model, token, cache, args.new_tokens, device)
-                del cache
-                conn.send(("LOADED", {"ids": reference, "ttft_ms": 1000*(baseline_first-t0),
-                                      "itl_ms": intervals([baseline_first] + times)}))
-                require(receive(conn, "START") == rid, "wrong request")
-                token, cache = advance(model, ids)
-                first_at = perf_counter()
-                conn.send(("TOKEN", (token, first_at)))
-                payload = pack(cache, shapes)
-                copied = perf_counter()
-                manifest = publish(client, rid, payload)
-                manifest.update(model=identity, first=token, length=args.prompt_tokens, tensors=len(shapes),
-                                pack_ms=1000*(copied-first_at), put_ms=1000*(perf_counter()-copied))
-                conn.send(("READY", manifest))
-                require(conn.poll(300), "timeout waiting for request acknowledgement")
-                reply, ack_rid = conn.recv()
-                require(reply in ("ACK", "NACK") and ack_rid == rid, "stale acknowledgement")
-                del cache, payload
-            else:
-                conn.send(("LOADED", None))
-                manifest = receive(conn, "READY")
-                require(manifest["model"] == identity and manifest["length"] == args.prompt_tokens,
-                        "incompatible model or sequence length")
-                t0 = perf_counter()
-                payload = retrieve(client, manifest, rid)
-                fetched = perf_counter()
-                cache = restore(payload, config, shapes, device, model.dtype)
-                if device.startswith("cuda"):
-                    torch.cuda.synchronize(device)
-                restored = perf_counter()
-                conn.send(("ACK", rid))
-                tokens, times = continuation(model, manifest["first"], cache, args.new_tokens, device)
-                conn.send(("DONE", {"ids": tokens, "times": times, "get_ms": 1000*(fetched-t0),
-                                    "restore_ms": 1000*(restored-fetched)}))
+            conn.send(("LOADED", None))
+            for _ in range(args.requests):
+                rid, prompt = receive(conn, "BEGIN")
+                try:
+                    if role == "P":
+                        prefill_request(conn, rid, prompt_ids(prompt), model, client, shapes, identity, args)
+                    else:
+                        decode_request(conn, rid, model, client, shapes, identity, device, args)
+                except Exception:
+                    conn.send(("NACK", {"rid": rid, "error": traceback.format_exc()}))
+    except (EOFError, BrokenPipeError):
+        pass
     except BaseException:
         conn.send(("NACK", traceback.format_exc()))
     finally:
@@ -219,56 +238,67 @@ def server(command):
         proc.stdout.close()
 
 
+def exchange(args, peers, rid, prompt, inject_failure):
+    prefill, decode = peers
+    for conn in peers:
+        conn.send(("BEGIN", (rid, prompt)))
+    baseline = receive(prefill, "BASELINE")
+    start = perf_counter()
+    prefill.send(("START", rid))
+    first, first_at = receive(prefill, "TOKEN")
+    manifest = receive(prefill, "READY")
+    require(manifest["first"] == first and manifest["rid"] == rid, "stale producer")
+    if inject_failure:
+        manifest["size"] += PAGE
+    decode.send(("READY", manifest))
+    require(decode.poll(300), "timeout waiting for acknowledgement")
+    kind, reply = decode.recv()
+    if kind == "NACK":
+        require(reply["rid"] == rid, "stale rejection")
+        prefill.send(("NACK", rid))
+        require(inject_failure and "missing handoff page" in reply["error"], reply["error"])
+        print(f"Verified NACK for missing page in {rid}; decoder never installed the cache", flush=True)
+        return
+    require(kind == "ACK" and reply == rid and not inject_failure, "invalid handoff acknowledgement")
+    prefill.send(("ACK", rid))
+    result = receive(decode, "DONE")
+    require(baseline["ids"] == result["ids"], "split and monolithic greedy IDs differ")
+    elapsed = intervals([first_at] + result.pop("times"))
+    print(json.dumps({"model": args.model.name, "devices": [args.prefill_device,args.decode_device],
+                      "request": rid, "prompt": prompt, "prompt_tokens": args.prompt_tokens,
+                      "new_tokens": args.new_tokens, "state_bytes": manifest["size"],
+                      "pages": math.ceil(manifest["size"]/PAGE), "tensors": manifest["tensors"],
+                      "baseline": baseline, "ids": result["ids"],
+                      "split_ttft_ms": 1000*(first_at-start), "split_itl_ms": elapsed,
+                      **{k:manifest[k] for k in ("pack_ms","put_ms")},
+                      **{k:result[k] for k in ("get_ms","restore_ms")}}, indent=2), flush=True)
+
+
 def run(args):
-    # Only request identity, first token, manifest, ACK and timings cross the pipes.
+    # Only control metadata and generated IDs cross the pipes.
     ctx = multiprocessing.get_context("spawn")
-    rid = uuid.uuid4().hex
     with ExitStack() as stack:
-        endpoint = stack.enter_context(server([args.build / "kvfabric_master", "127.0.0.1:0"]))
-        for node in ("pd-a", "pd-b"):
-            stack.enter_context(server([args.build / "kvfabric_server", "127.0.0.1", "0", str(PAGE),
-                                        str(MAX_PAGES//2), "--master", endpoint, "--node", node]))
+        endpoint = args.master
+        if not endpoint:
+            endpoint = stack.enter_context(server([args.build / "kvfabric_master", "127.0.0.1:0"]))
+            for node in ("pd-a", "pd-b"):
+                stack.enter_context(server([args.build / "kvfabric_server", "127.0.0.1", "0", str(PAGE),
+                                            str(MAX_PAGES//2), "--master", endpoint, "--node", node]))
         peers, jobs = [], []
+        rid = None
         try:
             for role in ("P", "D"):
                 control, remote = ctx.Pipe()
-                proc = ctx.Process(target=worker, args=(role, args, endpoint, rid, remote))
+                proc = ctx.Process(target=worker, args=(role, args, endpoint, remote))
                 proc.start()
                 remote.close()
                 peers.append(control)
                 jobs.append(proc)
-            prefill, decode = peers
-            baseline = receive(prefill, "LOADED")
-            receive(decode, "LOADED")
-            start = perf_counter()
-            prefill.send(("START", rid))
-            first, first_at = receive(prefill, "TOKEN")
-            manifest = receive(prefill, "READY")
-            require(manifest["first"] == first and manifest["rid"] == rid, "stale producer")
-            if args.check_incomplete:
-                # Announce one extra page under the same UUID; it was never written.
-                manifest["size"] += PAGE
-                decode.send(("READY", manifest))
-                require(decode.poll(300), "timeout waiting for incomplete handoff rejection")
-                kind, reason = decode.recv()
-                require(kind == "NACK" and "missing handoff page" in reason, "D accepted incomplete state")
-                prefill.send(("NACK", rid))
-                print(f"Verified NACK for missing page in {rid}; decoder never installed the cache", flush=True)
-                return
-            decode.send(("READY", manifest))
-            ack = receive(decode, "ACK")
-            require(ack == rid, "stale acknowledgement")
-            prefill.send(("ACK", ack))
-            result = receive(decode, "DONE")
-            require(baseline["ids"] == result["ids"], "split and monolithic greedy IDs differ")
-            elapsed = intervals([first_at] + result.pop("times"))
-            print(json.dumps({"model": args.model.name, "devices": [args.prefill_device,args.decode_device],
-                              "request": rid, "prompt_tokens": args.prompt_tokens, "new_tokens": args.new_tokens,
-                              "state_bytes": manifest["size"], "pages": math.ceil(manifest["size"]/PAGE),
-                              "tensors": manifest["tensors"], "baseline": baseline, "ids":result["ids"],
-                              "split_ttft_ms": 1000*(first_at-start), "split_itl_ms":elapsed,
-                              **{k:manifest[k] for k in ("pack_ms","put_ms")},
-                              **{k:result[k] for k in ("get_ms","restore_ms")}}, indent=2),flush=True)
+            for conn in peers:
+                receive(conn, "LOADED")
+            for i in range(args.requests):
+                rid = uuid.uuid4().hex
+                exchange(args, peers, rid, args.prompt[i % len(args.prompt)], args.check_incomplete and i == 0)
         except BaseException:
             for conn in peers:
                 try:
@@ -293,6 +323,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--build", type=Path, default=Path("build"))
+    ap.add_argument("--master", help="existing Master endpoint; requires nodes with 1 MiB pages")
+    ap.add_argument("--requests", type=int, default=1)
+    ap.add_argument("--prompt", action="append", help="repeat to cycle through multiple prompt texts")
     ap.add_argument("--prefill-device", default="cuda:0")
     ap.add_argument("--decode-device", default="cuda:1")
     ap.add_argument("--prompt-tokens", type=int, default=64)
@@ -300,6 +333,9 @@ if __name__ == "__main__":
     ap.add_argument("--check-incomplete", action="store_true", help="verify rejection when the last page is missing")
     args = ap.parse_args()
     require(1 <= args.prompt_tokens <= 2048 and 2 <= args.new_tokens <= 128, "token count outside supported range")
+    require(args.requests > 0, "request count must be positive")
+    args.prompt = args.prompt or ["Explain how a distributed cache separates metadata from tensor bytes. ",
+                                  "List the first ten prime numbers in increasing order. "]
     args.build = args.build.resolve()
     args.model = args.model.resolve()
     sys.path.insert(0, str(args.build / "python"))
