@@ -74,3 +74,8 @@ if(BUILD_TESTING)
         $<TARGET_FILE:kvfabric_master> $<TARGET_FILE:kvfabric_server> $<TARGET_FILE:cluster_test>)
     set_tests_properties(cluster PROPERTIES TIMEOUT 45)
 endif()
+
+option(KVFABRIC_BUILD_PYTHON "Build the Python host-buffer client" OFF)
+if(KVFABRIC_BUILD_PYTHON)
+    add_subdirectory(python)
+endif()

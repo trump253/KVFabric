@@ -1,4 +1,8 @@
 {
+    "cmake.configureSettings": {
+        "KVFABRIC_BUILD_PYTHON": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+    },
     "cmake.generator": "Ninja",
     "cmake.buildDirectory": "${workspaceFolder}/build-vscode",
     "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
