@@ -1,6 +1,6 @@
 # 回环 TCP 读取优化记录
 
-2026-12-02，在 Ubuntu 24.04、Xeon Gold 6326、GCC 13.3 Release 下测量。客户端和节点分别固定在同一 NUMA 节点的物理核 4、2。服务端始终使用 M2 提交 `a5ae51b` 的同一版本。对照仅替换客户端：基线走拥有型 GET 后复制至 Host Buffer，优化后走 M6 的 `get_into`，调用方最终持有的字节相同。gRPC、跨机网络、SSD 和 GPU 计算时间均不在此计时范围内。[测量入口](../benchmarks/transfer_bench.cpp)
+2026-12-02，在 Ubuntu 24.04、Xeon Gold 6326、GCC 13.3 Release 下测量。客户端和节点分别固定在同一 NUMA 节点的物理核 4、2。服务端始终使用 M2 提交 `a5ae51b` 的同一版本（第一项实验）。对照仅替换客户端：基线走拥有型 GET 后复制至 Host Buffer，优化后走 M6 的 `get_into`，调用方最终持有的字节相同。gRPC、跨机网络、SSD 和 GPU 计算时间均不在此计时范围内。[测量入口](../benchmarks/transfer_bench.cpp)
 
 ## 定位
 
@@ -8,7 +8,7 @@
 
 ## 正式对照
 
-64 个预填充的热页，150 槽 DRAM，单前台持久连接，先跑 64 批并逐字节校验。每种配置独立完成五组 A/B，奇偶轮交换顺序。每批按完成时间计算延迟，表中各列取五轮对应指标的中位数。GiB/s 只计成功读回的有效载荷，CPU ms/GiB 用客户端进程的用户态与内核态 CPU 时间除以有效 GiB。768 KiB 和 2 MiB 分别等于两种 Qwen3.5 配置中 64 token 的 BF16 全注意力 K/V 字节数。混合模型还有独立的线性状态，实际适配器按固定槽切片。该测试使用表内的单一页长。
+64 个预填充的热页，150 槽 DRAM，单前台持久连接，先跑 64 批并逐字节校验。每种配置独立完成五组 A/B，奇偶轮交换顺序。每批按完成时间计算延迟，表中各列取五轮对应指标的中位数。GiB/s 只计成功读回的有效载荷，CPU ms/GiB 用客户端进程的用户态与内核态 CPU 时间除以有效 GiB。768 KiB 和 2 MiB 分别等于两种 Qwen3.5 配置中 64 token 的 BF16 全注意力 K/V 字节数。混合模型还有独立的线性状态，实际适配器按固定槽切片。该测试使用表内的单一页长。各轮对应的延迟分位数、带宽和 CPU 结果已提交。[逐轮数据](../benchmarks/loopback.csv)
 
 | 页 × 批量 | 读取轮数 | 有效 GiB/s，前 → 后 | 批 P50 ms | 批 P99 ms | 客户端 CPU ms/GiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -20,16 +20,19 @@
 
 并发写入实验在独立连接以固定速率提交不同 key，实际完成每秒 15.041 → 15.091 个 PUT，CPU 口径包括客户端两个线程。
 
-8 页批量的尾部仍可到约 50 ms，本轮未归因到网络栈或调度器。单核回环吞吐还受载荷、帧数和机器负载影响。关于推理 TTFT、生成与实际存储命中，见 [M4 实验](M4.md)。
+第一次优化后 8 页批量尾部仍可到约 50 ms，下文给出第二次实验的抓包定位。单核回环吞吐还受载荷、帧数和机器负载影响。关于推理 TTFT、生成与实际存储命中，见 [M4 实验](M4.md)。
 
 ## 复现
 
 在仓库根目录执行。临时目录只保存旧版本与测量程序。以下固定一端口，先确认没有本机服务占用。更换页长之前重启同一个旧版节点。
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target kvfabric_bench
 exp_dir=$(mktemp -d)
+mkdir "$exp_dir/optimized"
+git archive de323fa | tar x -C "$exp_dir/optimized"
+cmake -S "$exp_dir/optimized" -B "$exp_dir/new-build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build "$exp_dir/new-build" --target kvfabric_bench
+optimized="$exp_dir/new-build/kvfabric_bench"
 git archive a5ae51b | tar x -C "$exp_dir"
 cmake -S "$exp_dir" -B "$exp_dir/b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build "$exp_dir/b" --target kvfabric_server kvfabric_transport
@@ -39,15 +42,15 @@ taskset -c 2 "$exp_dir/b/kvfabric_server" 127.0.0.1 17400 2097152 150 &
 node_pid=$!
 # 两端均填入预分配目标。加参 15 可另开连接每秒写入 15 个新页
 for round in 1 2 3 4 5; do
-    if (( round % 2 )); then clients=("$exp_dir/before" build/kvfabric_bench)
-    else clients=(build/kvfabric_bench "$exp_dir/before"); fi
+    if (( round % 2 )); then clients=("$exp_dir/before" "$optimized")
+    else clients=("$optimized" "$exp_dir/before"); fi
     for client in "${clients[@]}"; do taskset -c 4 "$client" 17400 2097152 4 600 0; done
 done
 kill "$node_pid"
 wait "$node_pid"
 ```
 
-采样时将节点页长设为 1835008，同样固定服务端与客户端核心，使用 `LD_PRELOAD=libprofiler.so.0 CPUPROFILE=/tmp/client.prof CPUPROFILE_FREQUENCY=500` 启动客户端并传参 `17400 1835008 4 2100 0`。查看 `google-pprof --addresses --text <客户端可执行文件> /tmp/client.prof`。
+采样时将节点页长设为 1835008，同样固定服务端与客户端核心，使用 `LD_PRELOAD=libprofiler.so.0 CPUPROFILE=/tmp/client.prof CPUPROFILE_FREQUENCY=500` 启动客户端并传参 `17400 1835008 4 2100 0`。复现第一项时固定使用 `de323fa` 可排除后续 socket 选项的影响。查看 `google-pprof --addresses --text <客户端可执行文件> /tmp/client.prof`。
 
 **可复核的简历素材**：在 C++20 异步 TCP 客户端中引入有界接收缓冲复用与面向 Host Buffer 的批量读取，完成整帧校验后填充目标页。在单机回环、4 × 2 MiB、五轮配对实验中，有效读取带宽提高到原来的 3.15 倍，客户端 CPU/GiB 下降约 75%。讲解时可以从两条热点指令、一次被省去的复制以及持久连接的高水位内存成本展开。
 
