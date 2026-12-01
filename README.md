@@ -4,20 +4,36 @@ KVFabric 的目标是为 SGLang HiCache 提供跨推理实例共享的 L3 KV Pag
 
 ## 构建与运行
 
-M0/M1 已完成。在仓库根目录用 C++20 工具链构建静态库 `kvfabric_storage`，再运行单进程存储测试。所有依赖来自 C++ 标准库和系统线程库。
+M0–M2 已完成。当前可启动一个独立的 DRAM 存储节点，用 C++ 客户端经 TCP 批量读写 KV 页。在仓库根目录使用 C++20、CMake、Ninja 和 Boost 头文件构建。CTest 的进程间测试还使用 Python 3 标准库。
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/storage_test
 ```
+
+要手动跑一次往返，在一个终端启动每页 4 字节、共两个槽位的节点。
+
+```sh
+./build/kvfabric_server 127.0.0.1 7400 4 2
+```
+
+在另一个终端从仓库根目录执行。服务端看到的是二进制页，`cmp` 会比较包括零字节在内的全部内容。实验结束后在服务端终端按 Ctrl+C。
+
+```sh
+sample_dir=$(mktemp -d)
+printf 'K\0V1' > "$sample_dir/in"
+./build/kvfabric_client 127.0.0.1 7400 put prefix/a "$sample_dir/in"
+./build/kvfabric_client 127.0.0.1 7400 get prefix/a "$sample_dir/out"
+cmp "$sample_dir/in" "$sample_dir/out"
+rm -r "$sample_dir"
+```
+
+一次命令可带多组 `KEY FILE`，或用 `exists KEY [KEY ...]` 查询。结果按请求顺序输出。退出码 0 表示全部成功（含重复写），2 表示至少一项 miss 或业务失败，1 表示参数、文件或传输错误。C++ 程序可保留同一个 `TcpClient` 跨批复用连接。[SDK 接口](include/kvcache/tcp_client.h)
 
 ### VS Code Remote
 
-在远程窗口打开仓库根目录。若「配置」显示「未选择工具包」，点这一行选本机 GCC（本机为 `GCC 13.3.0 x86_64-linux-gnu`），保留 `Debug`。配置完成后，生成目标选 `all`，启动目标选 `storage_test`，在测试视图运行 `storage`。CMake Tools 使用 Ninja，将 IDE 构建和 IntelliSense 的编译数据库放在 `build-vscode/`。命令行 Release 构建使用上面的 `build/`。[工作区配置](.vscode/settings.json)
-
-本机已验证 CMake Tools 1.25.10 配置这两个目标，C/C++ 1.35.6 使用 GCC 的 C++20 模式解析源码。按相同编译参数检查了三个实现/测试文件和两个公共头文件，GCC 语法诊断为零。
+在远程窗口打开仓库根目录。若「配置」显示「未选择工具包」，点这一行选本机 GCC，保留 `Debug`。生成目标选 `all`。测试视图中的 `storage` 运行 M1 单元测试，`transport` 会启动并回收 M2 的服务端进程。启动目标选 `kvfabric_server` 可手动启动默认节点。IDE 的编译数据库在 `build-vscode/`，命令行 Release 构建使用 `build/`。[工作区配置](.vscode/settings.json)
 
 ## M0 环境与依赖
 
@@ -62,7 +78,7 @@ M4 需要 pybind11 和独立的 SGLang、PyTorch 及配套 GPU 内核环境。�
 2. **写入和发布。** `put` 接受非空 key 和恰好一页的字节。锁覆盖查重、选槽、复制和索引发布，读者只能取得整页。相同 key 以首次成功写入为准，重复写返回 `already_present` 并保留原内容和 LRU 顺序。业务层负责让 key 唯一标识内容及布局。[CacheManager::put](src/storage/cache_manager.cpp)
 3. **读取和回收。** 索引指向 LRU 链表节点。`get` 命中时把节点移到表头，交给调用方一个可复制的只读句柄。池满时从表尾跳过被读者持有的页，淘汰第一个只由缓存持有的页。全部被持有时返回 `no_capacity`，调用方可以在读者释放后重试。即使管理器已析构，只要读者继续持有句柄，从它取得的 `span` 就有效。[ReadHandle 和接口](include/kvcache/cache_manager.h)
 
-M1 用一把缓存锁保持索引与 LRU 一致。单页复制期间，同一管理器的其他查找或写入会等待。若池满且有许多在读页，选槽最坏需要扫描整条 LRU。后续 TCP 传输持有读句柄直至发送完成，再用实测负载判断锁竞争。
+M1 用一把缓存锁保持索引与 LRU 一致。单页复制期间，同一管理器的其他查找或写入会等待。若池满且有许多在读页，选槽最坏需要扫描整条 LRU。M2 的 TCP 发送沿用这个读句柄，直至异步发送完成。
 
 **实际验证（2026-12-01）。** GCC 13.3 Release 构建通过，CTest 为 `1/1`。同一个入口测试了池耗尽与归还、非法长度和重复写入的处理、LRU 与读句柄保活，以及四线程争写同一 4 KiB 页。争写检查恰好一次 `stored`、三次 `already_present`，并逐字节核对各读者获得胜者的数据。Debug 分别用 ASan + UBSan 和 TSan 运行同一测试，均通过。[核心测试](tests/storage_test.cpp)
 
@@ -72,12 +88,35 @@ M1 用一把缓存锁保持索引与 LRU 一致。单页复制期间，同一管
 2. 为什么只保存 `read.bytes()` 到异步回调会有风险？应该由谁把句柄保留到发送完成？
 3. 两个槽依次写入 A、B，客户端仍持有 A，再写 C 会淘汰谁？如果 B 也有人读，写者如何得知并重试？
 
+## M2 数据平面与 M1 联合走读
+
+从一笔跨进程 GET 跟到槽位回收，再回头看 PUT。
+
+1. **发送查询。** `TcpClient::get` 将一批 key 编成一帧，复用到该节点的连接。SDK 对调用方同步返回，内部协程用 Asio 异步连接和收发。每个客户端对象同时处理一批，同一对象上的其他调用在互斥锁前等待。请求 ID、操作和数量必须与应答一致。[TCP 客户端](src/client/tcp_client.cpp)
+2. **固定槽位。** 服务端 `serve` 读满并校验请求，对每个 key 调用 M1 的 `CacheManager::get`。命中时，LRU 节点移到表头，新增一个持有槽位的 `ReadHandle`。EXISTS 同样刷新命中的 LRU，只返回状态。[缓存管理器](src/storage/cache_manager.cpp)
+3. **发送缓存页。** 每个命中的 `ReplyPart` 持有读句柄，Asio 的 buffer 指向槽内原始字节。协程挂起时句柄仍然有效，其他连接可继续读写。写完或断连展开协程后释放读句柄，此时仍在索引中的页才有机会被 LRU 淘汰。客户端收齐并校验整帧，再把结果复制给调用方。[服务端会话](src/server/storage_server.cpp)
+4. **对照写入。** PUT 先收齐有界的请求体，校验所有项的结构后，逐页调用 `CacheManager::put` 复制并发布。半帧断开会丢弃整个未收完的请求。完整批次按项返回结果，一页长度错误可以与另一页成功同时出现。若写完后应答丢失，调用方可按同一个不可变 key 显式重试，SDK 在下一次调用时重连。[帧解析](src/transport/protocol.cpp)
+
+**协议与边界。** 每批使用 16 字节帧头，依次为 `KVF1`、操作、方向、项数、请求 ID、正文长度，多字节整数用网络字节序。每个请求项有两个 32 位长度（key、数据），随后是对应字节。应答项为 32 位状态、32 位数据长度及数据，顺序对应请求。每批最多 64 项，每个 key 为 1–1024 字节，每个方向正文最多 16 MiB。若某个 GET 命中页放不进本批应答，对应项返回 `too_large`，可缩小批次重试。[协议定义](src/transport/protocol.h)
+
+节点用单个 I/O 线程调度至多 32 条连接，每条连接一次处理一帧。命令行格式为 `kvfabric_server [address [port [block_size [block_count [timeout_ms]]]]]`，默认 `127.0.0.1 7400 4096 1024 30000`。服务端的截止时间从开始等本帧头到完成应答，空闲连接同样会到期。客户端的网络截止时间覆盖本批连接、写入和收齐应答。池外内存包括每条连接接收中的一份正文，PUT 的整页复制在 I/O 线程上完成。
+
+**实际验证（2026-12-01，单机回环）。** Release、VS Code Debug 和启用 ASan + UBSan 的 Debug 均通过 `storage` 与 `transport` 两个 CTest 入口。集成测试运行真实服务端进程，覆盖批量命中与 miss、重复 key、非法页、两个客户端争写，以及断连或超时后同一 key 的重新写入。单槽 8 MiB 慢读者用例在 GET 头到达后暂停接收，另一连接 PUT 得到 `no_capacity`。关闭读连接后重试成功，旧 key 返回 miss，新页逐字节一致。[集成测试](tests/transport_test.cpp)
+
+### 一起复盘 M1 和 M2
+
+1. 跟读 `test_slow_reader`。另一条连接得到 `no_capacity` 时，服务端的哪个对象还持有旧页？如果只在协程里保存 `span`，会发生什么？
+2. 读 `test_interrupted_put`。上传一半就断开，与服务端已发布、应答途中断开，两种情况下客户端各能判断什么？
+3. 连续两次调用 SDK 的 GET 与分别运行两次 CLI 的 GET，连接生命周期有何区别？为什么 SDK 要核对返回的请求 ID？
+
 ## 参考源码与归属
 
-M0/M1 的 C++ 代码独立实现。以下链接固定本次阅读的提交，便于对照设计。
+M0–M2 的 C++ 代码独立实现。以下链接固定本次阅读的提交，便于对照设计。
 
 | 来源 | 阅读重点及在 KVFabric 中的取舍 |
 | --- | --- |
+| llfcchat · `4a01c4f` · GPLv3 | 阅读 CSession 补齐分段消息、在写完成回调后移除队首的路径。M2 通过协程帧保活一批读句柄。[分段读](https://github.com/secondtonone1/llfcchat/blob/4a01c4f2538e7b12e5da293556bac43a2c1c3b6d/server/ChatServer/CSession.cpp#L230-L249) · [发送完成](https://github.com/secondtonone1/llfcchat/blob/4a01c4f2538e7b12e5da293556bac43a2c1c3b6d/server/ChatServer/CSession.cpp#L195-L207) |
+| Mooncake TCP 与 nano-mooncake TransferEngine | Mooncake 校验 batch 容量并按目标复用连接，nano-mooncake 聚合逐项结果、按长度完成传输。M2 采用有界批次和每个 SDK 客户端一条持久连接。[Mooncake submitTransfer](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-transfer-engine/src/transport/tcp_transport/tcp_transport.cpp#L561-L580) · [连接复用](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-transfer-engine/src/transport/tcp_transport/tcp_transport.cpp#L778-L789) · [nano-mooncake BatchDesc](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/transfer_engine.py#L66-L97) |
 | CUDALM-Core · `3cff045` | BlockManager 从空闲表取还块，PagedKvPool 检查字节数再分配 GPU 存储。M1 沿用块号管理思路，在 DRAM 内以字节页保存数据。该提交根目录未见许可证。[BlockManager](https://github.com/trump253/cudalm-core/blob/3cff0455450d355a840404effd0a711540761e34/src/runtime/block_manager.cpp#L98-L139) · [PagedKvPool](https://github.com/trump253/cudalm-core/blob/3cff0455450d355a840404effd0a711540761e34/src/runtime/paged_kv_pool.cpp#L85-L116) |
 | Mooncake Store · `e891e3e` · Apache-2.0 | 分配器返回拥有缓冲区的句柄，析构时由存活的分配器回收空间。客户端向 Master 申请副本位置，完成写入后提交结果。M1 借鉴句柄回收和写完再发布的顺序。[AllocatedBuffer 析构](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/allocator.cpp#L98-L106) · [分配与回收](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/allocator.cpp#L313-L348) · [Client::Put](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/client_service.cpp#L2117-L2227) |
 | nano-mooncake · `ea051a5` | StoreClient 演示申请位置、传输和提交的调用链。原型的 BumpAllocator 只增长偏移，KVFabric 通过空闲表循环使用槽位。该提交源码树未见许可证，仅参考设计。[StoreClient.put](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/mooncake_store.py#L234-L271) · [BumpAllocator](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/mooncake_store.py#L70-L87) |
