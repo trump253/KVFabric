@@ -30,7 +30,17 @@ ctest --test-dir build --output-on-failure
 | 工作区 | `/root/KVFabric` 是独立项目目录，与 `/workspace` 同处容器 overlay，可用约 260 GiB |
 | 挂载存储 | `/opt/data/private` 是可写 NFS 挂载，卷可用约 102 TiB。个人配额及数据保留期有待确认 |
 
-依赖随模块引入。M2 的 Boost.Asio 采用 Ubuntu 的 Boost 1.83 候选包，M3 的控制平面候选为 gRPC 1.51.1 和 Protobuf 3.21.12。M4 的 Python 绑定候选为 pybind11 2.11.1。既有 vLLM 环境维持原配置，SGLang 将使用独立环境。`v0.5.19-cu129` 是待验证候选，待该驱动上完成 GPU 小模型推理再固定版本。[SGLang 安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
+M2 的 Boost.Asio 采用 Ubuntu 的 Boost 1.83 候选包。M4 的 Python 绑定候选为 pybind11 2.11.1。既有 vLLM 环境维持原配置，SGLang 将使用独立环境。`v0.5.19-cu129` 是待验证候选，待该驱动上完成 GPU 小模型推理再固定版本。[SGLang 安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
+
+M3 的 C++ 控制平面已在本机安装 gRPC 1.51.1 和 Protobuf 3.21.12。在 Ubuntu 24.04 上用管理员权限安装开发库和代码生成器，再核对版本。
+
+```sh
+apt-get install --no-install-recommends libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+pkg-config --modversion grpc++ protobuf
+protoc --version
+```
+
+2026-12-01 实测用 CMake 找到系统库，通过 `protoc` 和 `grpc_cpp_plugin` 从同一个 `.proto` 生成消息类和 RPC 桩。GCC 13.3 以 C++20 编译链接后，客户端通过本机回环 TCP 调用 `RoundTrip`，收到并核对了 `ack/KVFabric`。
 
 ### M0 复盘问题
 
