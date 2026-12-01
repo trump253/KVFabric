@@ -1,16 +1,53 @@
 # KVFabric
 
-KVFabric 的目标是为 SGLang HiCache 提供跨推理实例共享的 L3 KV Page 存储。目标架构由单 Master 和多个 Storage Server 组成。客户端通过 gRPC 向 Master 申请位置或查询目录，通过异步 TCP 与持有该页的节点交换数据。开发顺序、长期约定和各阶段验收条件见[《KVFabric 开发指南》](KVFabric-开发指南.md)。
+KVFabric 为推理进程提供共享 L3 缓存。单 Master 通过 gRPC 管理节点、对象目录、预留和提交。KV 页在客户端和 Storage Server 之间直接通过 Boost.Asio TCP 传输。每个节点有独立的固定块 DRAM 池，可选固定槽位冷文件。长期约定见[《KVFabric 开发指南》](KVFabric-开发指南.md)。
 
 ## 构建与运行
 
-M0–M2 已完成。当前可启动一个独立的 DRAM 存储节点，用 C++ 客户端经 TCP 批量读写 KV 页。在仓库根目录使用 C++20、CMake、Ninja 和 Boost 头文件构建。CTest 的进程间测试还使用 Python 3 标准库。
+在 Ubuntu 上安装 C++20 工具链和依赖。Python 绑定只需要 CPython 开发头和 pybind11，编译及集群测试可在 CPU 机器上完成。
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-cmake --build build
+apt-get install --no-install-recommends cmake ninja-build g++ libboost-dev libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc python3-dev pybind11-dev
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DKVFABRIC_BUILD_PYTHON=ON
+cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
+
+**运行集群。** 以下三个常驻命令分别在三个终端执行，在第四个终端读写一页。停止时在服务端终端按 Ctrl+C。
+
+```sh
+build/kvfabric_master 127.0.0.1:7500
+build/kvfabric_server 127.0.0.1 7401 4096 64 --master 127.0.0.1:7500 --node a
+build/kvfabric_server 127.0.0.1 7402 4096 64 --master 127.0.0.1:7500 --node b
+```
+
+```sh
+PYTHONPATH=build/python python3 - <<'PYTHON'
+from kvfabric_native import ClusterClient
+c = ClusterClient("127.0.0.1:7500")
+page = bytes(range(256)) * 16
+assert c.put_many(["demo"], [page]) == [True]
+out = bytearray(4096)
+assert c.get_into(["demo"], [out]) == [True] and out == page
+PYTHON
+```
+
+## 阶段与学习入口
+
+| 阶段 | 跟读路径与实验证据 |
+| --- | --- |
+| M1–M2 | 从慢读者测试跟到发送完成和槽位回收。[联合走读](#m2-数据平面与-m1-联合走读) |
+| M3 | 预留、TCP PUT、版本化提交、掉线失效。验证 32:64 槽的两节点分配和逐字节回读。[控制面](docs/M3.md) |
+| M4 | 两个独立 SGLang TP=1 进程共享 Qwen3.5 全注意力 K/V 和线性注意力检查点。[HiCache 与实测](docs/M4.md) |
+| M5 | DRAM 页降级、冷文件短写、读提升与最终淘汰。[节点分层存储](docs/M5.md) |
+| M6 | 追踪一个 Python Host Buffer 的所有权，再重做五轮前后对照。[开发导读](docs/M6.md) · [性能与优化记录](docs/performance.md) |
+| 扩展一 | 热读触发双副本、轮转选择、同次读取故障回退。[热点副本](docs/replication.md) |
+| 扩展二 | vLLM CPU offload 槽与多个独立 Engine 的远端命中。[vLLM 接入](docs/vLLM.md) |
+| 扩展三 | 两个独立的 Transformers P/D 进程移交 Qwen3.5 混合缓存，校验完整后 ACK。[实验与边界](docs/pd-handoff.md) |
+
+**学习顺序。** 先运行 `ctest --test-dir build -R 'storage|transport' -V`，在 `test_slow_reader` 中找到谁持有最后一个块句柄，再运行 `ctest --test-dir build -R cluster -V`。沿 M3 的 `Locate → TCP PUT → COMMIT` 解释 Master 在哪个时刻允许另一个客户端读取。最后对照 M4 的模型输出和 M6 的数据路径，区分页传输耗时和首 token 延迟。
+
+### 独立存储节点
 
 要手动跑一次往返，在一个终端启动每页 4 字节、共两个槽位的节点。
 
@@ -33,7 +70,7 @@ rm -r "$sample_dir"
 
 ### VS Code Remote
 
-在远程窗口打开仓库根目录。若「配置」显示「未选择工具包」，点这一行选本机 GCC，保留 `Debug`。生成目标选 `all`。测试视图中的 `storage` 运行 M1 单元测试，`transport` 会启动并回收 M2 的服务端进程。启动目标选 `kvfabric_server` 可手动启动默认节点。IDE 的编译数据库在 `build-vscode/`，命令行 Release 构建使用 `build/`。[工作区配置](.vscode/settings.json)
+在远程窗口打开仓库根目录。若「配置」显示「未选择工具包」，点这一行选本机 GCC，保留 `Debug`。生成目标选 `all`。测试视图中的 `storage` 运行 M1 单元测试，`transport` 会启动并回收 M2 的服务端进程。测试视图中的 `cluster` 覆盖目录、多副本和冷层。启动目标选 `kvfabric_server` 可手动启动默认节点。IDE 的编译数据库在 `build-vscode/`，命令行 Release 构建使用 `build/`。[工作区配置](.vscode/settings.json)
 
 ## M0 环境与依赖
 
@@ -62,7 +99,7 @@ protoc --version
 - Asio 连续跑 3 轮，每轮 4 个客户端各复用一条连接。累计 48 个完整帧逐字节一致，覆盖 1 字节到 1 MiB 及拆分发送。另有 3 次发送方声明 128 字节、仅发送 19 字节就关闭写端，接收端均识别出不完整帧。
 - gRPC 用 `protoc` 和 `grpc_cpp_plugin` 从 `.proto` 生成 C++ 桩，客户端与服务端分进程运行。3 轮中每轮 8 个线程共享 channel，各发 32 次，累计 768/768 次响应的 ID 与二进制字段匹配。50 ms 截止时间均触发 `DEADLINE_EXCEEDED`，服务退出后使用原 channel 均返回 `UNAVAILABLE`。
 
-M4 需要 pybind11 和独立的 SGLang、PyTorch 及配套 GPU 内核环境。本机已有 Python 3.12 开发头文件。`v0.5.19-cu129` 是待验证的 SGLang 候选，待在现有驱动上跑通小模型再固定版本。M5 计划使用 Linux 的 `pread`/`pwrite` 实现 SSD 层。[SGLang 安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
+M4 使用 Ubuntu pybind11-dev 2.11.1 和独立环境 `/root/.venvs/kvfabric-sglang`。双 3090 实测使用 SGLang 0.5.10、PyTorch 2.9.1+cu128。模型路径与启动参数见 [M4 导读](docs/M4.md)。M5 使用 Linux 的 `posix_fallocate`、`pread`、`pwrite`。
 
 ### M0 复盘问题
 
