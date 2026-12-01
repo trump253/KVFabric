@@ -50,3 +50,25 @@ wait "$node_pid"
 采样时将节点页长设为 1835008，同样固定服务端与客户端核心，使用 `LD_PRELOAD=libprofiler.so.0 CPUPROFILE=/tmp/client.prof CPUPROFILE_FREQUENCY=500` 启动客户端并传参 `17400 1835008 4 2100 0`。查看 `google-pprof --addresses --text <客户端可执行文件> /tmp/client.prof`。
 
 **可复核的简历素材**：在 C++20 异步 TCP 客户端中引入有界接收缓冲复用与面向 Host Buffer 的批量读取，完成整帧校验后填充目标页。在单机回环、4 × 2 MiB、五轮配对实验中，有效读取带宽提高到原来的 3.15 倍，客户端 CPU/GiB 下降约 75%。讲解时可以从两条热点指令、一次被省去的复制以及持久连接的高水位内存成本展开。
+
+## 批量 GET 约 50 ms 尾延迟的定位
+
+在 IPv4 回环用两个物理核固定 server=2、client=4。以 `ea50131` 为基点，使用同一 GCC Release 构建分别切换两个连接端点的 `tcp::no_delay`。每轮 64 页工作集预热并核验字节，再测 600 次 768 KiB × 8 GET_into。四轮交替正序、逆序运行四种组合。表中 P50/P99 先在单轮求分位数，再对四轮结果取中位数。
+
+| NODELAY | 吞吐 GiB/s | P50 ms | P99 ms | 各轮 P99 范围 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 | 0.700 | 3.787 | 49.903 | 49.162–57.947 |
+| 仅 SDK | 2.097 | 2.190 | 25.133 | 4.565–46.235 |
+| 仅节点 | 0.599 | 4.418 | 50.032 | 49.726–51.397 |
+| 双端 | 2.493 | 2.228 | 4.463 | 3.697–5.365 |
+
+双端 strace 观察到 8 项 GET 的帧头、逐项前缀和 key 共 17 段，Asio 的首个 sendmsg 提交 16 个 iovec。最后一个 9 B key 由独立调用提交。反向 6 MiB 响应也有独立的 80 B 尾段。有一次服务端 sendmsg 已返回 80，客户端仍为最后这 80 B 在 epoll_wait 中等待 46.22 ms。
+
+对单个基准端口抓包，实际捕获 49,128 个回环包，内核丢包 0。一次请求先发送 143 B，对端在 43.422 ms 后发纯 ACK，18 µs 后客户端发出最后 9 B。反向响应也出现前一段 53 B 后等待 43.526 ms 的纯 ACK，17 µs 后才出现最后 80 B。两个方向的短尾均受到 Nagle 与 delayed ACK 的交互影响。现在在 SDK 成功连接后、节点接受连接后各设置一次 TCP_NODELAY。两次单页对照中双端 P99 为 0.393、0.448 ms。跨机网络的包数和尾延迟仍需分别测量。
+
+```sh
+cmake --build build --target kvfabric_server kvfabric_bench -j4
+taskset -c 2 build/kvfabric_server 127.0.0.1 7400 786432 150
+# 另一个终端
+taskset -c 4 build/kvfabric_bench 7400 786432 8 600 0
+```

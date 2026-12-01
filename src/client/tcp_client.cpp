@@ -65,6 +65,7 @@ struct TcpClient::Connection {
         stream.expires_after(timeout);
         if (!stream.socket().is_open()) {
             co_await stream.async_connect(endpoint, asio::use_awaitable);
+            stream.socket().set_option(tcp::no_delay(true));
         }
         co_await asio::async_write(stream, buffers, asio::use_awaitable);
 

@@ -114,6 +114,7 @@ std::vector<ReplyPart> process_batch(const std::vector<wire::RequestItem>& items
 asio::awaitable<void> serve(tcp::socket socket, kvcache::CacheManager& cache,
                             std::chrono::milliseconds timeout, kvcache::NodeControl* control,
                             asio::thread_pool* workers) {
+    socket.set_option(tcp::no_delay(true));
     TimedStream stream(std::move(socket));
     for (;;) {
         stream.expires_after(timeout);
