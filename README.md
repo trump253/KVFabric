@@ -15,7 +15,7 @@ ctest --test-dir build --output-on-failure
 
 ### VS Code Remote
 
-在远程窗口打开仓库根目录，运行 `CMake: Configure`、`CMake: Build`，可从测试视图运行 `storage`。若首次打开时提示选择 Kit，选择本机 GCC。工作区使用 Ninja，C/C++ 扩展从 CMake Tools 获取当前目标的编译参数，并配置了 `build/compile_commands.json`。[工作区配置](.vscode/settings.json)
+在远程窗口打开仓库根目录。若「配置」显示「未选择工具包」，点这一行选本机 GCC（本机为 `GCC 13.3.0 x86_64-linux-gnu`），保留 `Debug`。配置完成后，生成目标选 `all`，启动目标选 `storage_test`，在测试视图运行 `storage`。CMake Tools 使用 Ninja，将 IDE 构建和 IntelliSense 的编译数据库放在 `build-vscode/`。命令行 Release 构建使用上面的 `build/`。[工作区配置](.vscode/settings.json)
 
 本机已验证 CMake Tools 1.25.10 配置这两个目标，C/C++ 1.35.6 使用 GCC 的 C++20 模式解析源码。按相同编译参数检查了三个实现/测试文件和两个公共头文件，GCC 语法诊断为零。
 

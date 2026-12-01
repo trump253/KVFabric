@@ -1,7 +1,8 @@
 {
     "cmake.generator": "Ninja",
+    "cmake.buildDirectory": "${workspaceFolder}/build-vscode",
     "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
     "C_Cpp.default.compileCommands": [
-        "${workspaceFolder}/build/compile_commands.json"
+        "${workspaceFolder}/build-vscode/compile_commands.json"
     ]
 }
