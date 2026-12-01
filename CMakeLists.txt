@@ -80,3 +80,6 @@ option(KVFABRIC_BUILD_PYTHON "Build the Python host-buffer client" OFF)
 if(KVFABRIC_BUILD_PYTHON)
     add_subdirectory(python)
 endif()
+
+add_executable(kvfabric_bench EXCLUDE_FROM_ALL benchmarks/transfer_bench.cpp)
+target_link_libraries(kvfabric_bench PRIVATE kvfabric_transport)

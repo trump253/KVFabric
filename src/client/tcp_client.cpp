@@ -4,6 +4,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
 
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
@@ -45,7 +46,8 @@ struct TcpClient::Connection {
     }
 
     asio::awaitable<std::vector<PageResult>> transfer(wire::Header request,
-                                                      std::span<const wire::RequestItem> items) {
+                                                      std::span<const wire::RequestItem> items,
+                                                      std::span<const std::span<std::byte>> dst) {
         const auto header = wire::encode_header(request, false);
         std::vector<wire::ItemPrefix> prefixes(items.size());
         std::vector<asio::const_buffer> buffers{asio::buffer(header)};
@@ -72,17 +74,33 @@ struct TcpClient::Connection {
         if (reply.op != request.op || reply.id != request.id || reply.count != request.count) {
             throw std::runtime_error("TCP response does not match request");
         }
-        std::vector<std::byte> body(reply.body_size);
-        co_await asio::async_read(stream, asio::buffer(body), asio::use_awaitable);
-        std::vector<PageResult> result;
-        result.reserve(items.size());
-        for (const auto& item : wire::decode_reply(reply, body)) {
-            result.push_back({item.status, {item.data.begin(), item.data.end()}});
+        // A connection serializes its exchanges. Reuse its bounded high-water
+        // buffer and validate the entire reply before touching any destinations.
+        if (reply.body_size > capacity) {
+            scratch = std::make_unique_for_overwrite<std::byte[]>(reply.body_size);
+            capacity = reply.body_size;
+        }
+        std::span body(scratch.get(), reply.body_size);
+        co_await asio::async_read(stream, asio::buffer(body.data(), body.size()), asio::use_awaitable);
+        const auto decoded = wire::decode_reply(reply, body);
+        std::vector<PageResult> result(decoded.size());
+        for (std::size_t i = 0; i < decoded.size(); ++i) {
+            const auto& item = decoded[i];
+            result[i].status = item.status;
+            if (item.data.empty()) continue;
+            if (dst.empty()) {
+                result[i].data.assign(item.data.begin(), item.data.end());
+            } else if (dst[i].size() == item.data.size()) {
+                std::memcpy(dst[i].data(), item.data.data(), item.data.size());
+            } else {
+                result[i].status = TransferStatus::invalid_page;
+            }
         }
         co_return result;
     }
 
-    std::vector<PageResult> exchange(wire::Op op, std::span<const wire::RequestItem> items) {
+    std::vector<PageResult> exchange(wire::Op op, std::span<const wire::RequestItem> items,
+                                     std::span<const std::span<std::byte>> dst = {}) {
         if (items.empty()) {
             return {};
         }
@@ -90,7 +108,7 @@ struct TcpClient::Connection {
         std::lock_guard lock(mutex);
         wire::Header request{op, static_cast<std::uint16_t>(items.size()), ++request_id, size};
         io.restart();
-        auto completed = asio::co_spawn(io, transfer(request, items),
+        auto completed = asio::co_spawn(io, transfer(request, items, dst),
                                        asio::bind_executor(io.get_executor(), asio::use_future));
         io.run();
         try {
@@ -101,14 +119,15 @@ struct TcpClient::Connection {
         }
     }
 
-    std::vector<PageResult> query(wire::Op op, std::span<const std::string> keys) {
+    std::vector<PageResult> query(wire::Op op, std::span<const std::string> keys,
+                                  std::span<const std::span<std::byte>> dst = {}) {
         check_count(keys.size());
         std::vector<wire::RequestItem> items;
         items.reserve(keys.size());
         for (const auto& key : keys) {
             items.push_back({key, {}});
         }
-        return exchange(op, items);
+        return exchange(op, items, dst);
     }
 
     asio::io_context io;
@@ -117,6 +136,8 @@ struct TcpClient::Connection {
     std::chrono::milliseconds timeout;
     std::mutex mutex;
     std::uint32_t request_id = 0;
+    std::unique_ptr<std::byte[]> scratch;
+    std::size_t capacity = 0;
 };
 
 TcpClient::TcpClient(std::string address, std::uint16_t port, std::chrono::milliseconds timeout)
@@ -136,6 +157,15 @@ std::vector<PageResult> TcpClient::put(std::span<const PutPage> pages) {
 
 std::vector<PageResult> TcpClient::get(std::span<const std::string> keys) {
     return connection_->query(wire::Op::get, keys);
+}
+
+std::vector<TransferStatus> TcpClient::get_into(std::span<const std::string> keys,
+                                                std::span<const std::span<std::byte>> dst) {
+    if (keys.size() != dst.size()) throw std::invalid_argument("keys and destinations differ in count");
+    std::vector<TransferStatus> status;
+    status.reserve(keys.size());
+    for (const auto& row : connection_->query(wire::Op::get, keys, dst)) status.push_back(row.status);
+    return status;
 }
 
 std::vector<PageResult> TcpClient::exists(std::span<const std::string> keys) {

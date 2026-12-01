@@ -3,7 +3,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include <cstring>
 #include <span>
 #include <vector>
 
@@ -64,15 +63,11 @@ std::vector<bool> get_into(ClusterClient& client, const std::vector<std::string>
     Buffers buffers(keys.size());
     buffers.acquire(targets, true);
     py::gil_scoped_release release;
-    const auto pages = client.get(keys);
-    std::vector<bool> hits(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        auto dst = buffers[i];
-        if (pages.at(i).status == TransferStatus::ok && pages[i].data.size() == dst.size()) {
-            std::memcpy(dst.data(), pages[i].data.data(), dst.size());
-            hits[i] = true;
-        }
-    }
+    std::vector<std::span<std::byte>> destinations;
+    destinations.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) destinations.push_back(buffers[i]);
+    std::vector<bool> hits;
+    for (auto status : client.get_into(keys, destinations)) hits.push_back(status == TransferStatus::ok);
     return hits;
 }
 

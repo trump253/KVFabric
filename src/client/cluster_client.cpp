@@ -28,7 +28,8 @@ struct ClusterClient::Session {
     }
 
     std::vector<PageResult> run(wire::Op op, std::span<const PutPage> pages,
-                                std::span<const std::string> keys) {
+                                std::span<const std::string> keys,
+                                std::span<const std::span<std::byte>> dst = {}) {
         const bool put = op == wire::Op::put;
         const auto size = put ? pages.size() : keys.size();
         const auto& writer = writer_id;
@@ -64,6 +65,7 @@ struct ClusterClient::Session {
                 for (std::size_t first = 0; first < jobs.size();) {
                     std::vector<std::string> tickets;
                     std::vector<PutPage> writes;
+                    std::vector<std::span<std::byte>> targets;
                     std::size_t request_size = 0, reply_size = 0;
                     auto end = first;
                     for (; end < jobs.size(); ++end) {
@@ -75,6 +77,7 @@ struct ClusterClient::Session {
                         request_size += request_bytes;
                         reply_size += reply_bytes;
                         tickets.push_back(ticket);
+                        if (!dst.empty()) targets.push_back(dst[job.index]);
                         if (put) writes.push_back({ticket, pages[job.index].data});
                     }
                     if (end == first) {
@@ -84,13 +87,17 @@ struct ClusterClient::Session {
                     try {
                         std::vector<PageResult> batch;
                         if (put) batch = client->put(writes);
-                        else if (op == wire::Op::get) batch = client->get(tickets);
+                        else if (!targets.empty()) {
+                            for (auto status : client->get_into(tickets, targets)) batch.push_back({status, {}});
+                        } else if (op == wire::Op::get) batch = client->get(tickets);
                         else batch = client->exists(tickets);
                         for (auto i = first; i < end; ++i) {
                             auto& result = results[jobs[i].index];
                             result = std::move(batch[i-first]);
                             if (op == wire::Op::get && result.status == TransferStatus::too_large) {
-                                result = std::move(client->get(std::span(tickets).subspan(i-first, 1)).front());
+                                const auto key = std::span(tickets).subspan(i-first, 1);
+                                if (targets.empty()) result = std::move(client->get(key).front());
+                                else result.status = client->get_into(key, std::span(targets).subspan(i-first, 1)).front();
                             }
                         }
                     } catch (const std::exception&) {
@@ -119,6 +126,14 @@ std::vector<PageResult> ClusterClient::put(std::span<const PutPage> pages) {
 }
 std::vector<PageResult> ClusterClient::get(std::span<const std::string> keys) {
     return session_->run(wire::Op::get, {}, keys);
+}
+std::vector<TransferStatus> ClusterClient::get_into(std::span<const std::string> keys,
+                                                    std::span<const std::span<std::byte>> dst) {
+    if (keys.size() != dst.size()) throw std::invalid_argument("keys and destinations differ in count");
+    std::vector<TransferStatus> status;
+    status.reserve(keys.size());
+    for (const auto& row : session_->run(wire::Op::get, {}, keys, dst)) status.push_back(row.status);
+    return status;
 }
 std::vector<PageResult> ClusterClient::exists(std::span<const std::string> keys) {
     return session_->run(wire::Op::exists, {}, keys);

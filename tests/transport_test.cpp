@@ -52,6 +52,11 @@ void test_batches(std::uint16_t port, std::size_t page_size) {
     const auto read = client.get(keys);
     CHECK(statuses(read, {ok, miss, ok}));
     CHECK(read[0].data == second && read[1].data.empty() && read[2].data == first);
+    std::vector hit(page_size, std::byte{7}), missing = hit, wrong_size(page_size - 1, std::byte{7});
+    std::array outputs{std::span(hit), std::span(missing), std::span(wrong_size)};
+    CHECK(client.get_into(keys, outputs) == std::vector({ok, miss, invalid_page}));
+    CHECK(hit == second && std::ranges::all_of(missing, [](auto v) { return v == std::byte{7}; }));
+    CHECK(std::ranges::all_of(wrong_size, [](auto v) { return v == std::byte{7}; }));
 }
 
 void test_competing_clients(std::uint16_t port, std::size_t page_size) {
