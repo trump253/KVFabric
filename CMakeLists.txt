@@ -9,6 +9,7 @@ find_package(Boost CONFIG REQUIRED)
 add_library(kvfabric_storage STATIC
     src/memory/block_pool.cpp
     src/storage/cache_manager.cpp
+    src/storage/cold_store.cpp
 )
 target_compile_features(kvfabric_storage PUBLIC cxx_std_20)
 target_include_directories(kvfabric_storage PUBLIC include)

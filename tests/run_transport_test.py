@@ -1,9 +1,11 @@
 """Run the C++ transport scenarios against a fresh loopback storage server."""
 
 from contextlib import ExitStack, contextmanager
+import os
 import select
 import subprocess
 import sys
+import tempfile
 
 
 def run(server_exe, test_exe, page_size, block_count, timeout_ms, *test_args):
@@ -31,8 +33,8 @@ def run(server_exe, test_exe, page_size, block_count, timeout_ms, *test_args):
 
 
 @contextmanager
-def listening(command):
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+def listening(command, env=None):
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=env)
     try:
         if not select.select([proc.stdout], [], [], 10)[0]:
             raise RuntimeError(f"Startup timed out: {command[0]}")
@@ -60,6 +62,13 @@ def cluster(master, server, test):
                 [server, "127.0.0.1", "0", "256", str(slots), "--master", endpoint, "--node", node]))
             nodes.append(proc)
         subprocess.run([test, endpoint, str(nodes[0].pid)], check=True, timeout=25)
+
+        # A distinct page size routes this scenario to the tiered node.
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, KVFABRIC_SSD_DIR=directory, KVFABRIC_SSD_SLOTS="2")
+            command = [server, "127.0.0.1", "0", "512", "1", "--master", endpoint, "--node", "tiered"]
+            with listening(command, env):
+                subprocess.run([test, endpoint, "cold"], check=True, timeout=15)
 
 
 if __name__ == "__main__":

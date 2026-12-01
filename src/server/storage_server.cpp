@@ -84,7 +84,9 @@ std::vector<ReplyPart> process_batch(const std::vector<wire::RequestItem>& items
         } else if (op == wire::Op::exists) {
             status = cache.contains(key) ? TransferStatus::ok : TransferStatus::miss;
         } else {
-            auto page = cache.get(key);
+            bool no_buffer = false;
+            auto page = cache.get(key, &no_buffer);
+            if (no_buffer) status = TransferStatus::no_capacity;
             if (page) {
                 if (page.bytes().size() > wire::max_body - reply_size) {
                     status = TransferStatus::too_large;
@@ -110,7 +112,8 @@ std::vector<ReplyPart> process_batch(const std::vector<wire::RequestItem>& items
 }
 
 asio::awaitable<void> serve(tcp::socket socket, kvcache::CacheManager& cache,
-                            std::chrono::milliseconds timeout, kvcache::NodeControl* control) {
+                            std::chrono::milliseconds timeout, kvcache::NodeControl* control,
+                            asio::thread_pool* workers) {
     TimedStream stream(std::move(socket));
     for (;;) {
         stream.expires_after(timeout);
@@ -122,7 +125,15 @@ asio::awaitable<void> serve(tcp::socket socket, kvcache::CacheManager& cache,
         {
             std::vector<std::byte> body(header.body_size);
             co_await asio::async_read(stream, asio::buffer(body), asio::use_awaitable);
-            parts = process_batch(wire::decode_request(header, body), header.op, cache, control, reply_size);
+            auto items = wire::decode_request(header, body);
+            if (workers) {
+                // The enclosing coroutine owns the input bytes until the worker returns.
+                parts = co_await asio::co_spawn(*workers, [&]() -> asio::awaitable<std::vector<ReplyPart>> {
+                    co_return process_batch(items, header.op, cache, control, reply_size);
+                }, asio::use_awaitable);
+            } else {
+                parts = process_batch(items, header.op, cache, control, reply_size);
+            }
         }
 
         header.body_size = static_cast<std::uint32_t>(reply_size);
@@ -144,14 +155,14 @@ asio::awaitable<void> serve(tcp::socket socket, kvcache::CacheManager& cache,
 
 asio::awaitable<void> accept_clients(tcp::acceptor& acceptor, kvcache::CacheManager& cache,
                                      std::chrono::milliseconds timeout, std::size_t& active,
-                                     kvcache::NodeControl* control) {
+                                     kvcache::NodeControl* control, asio::thread_pool* workers) {
     for (;;) {
         auto socket = co_await acceptor.async_accept(asio::use_awaitable);
         if (active == max_connections) {
             continue;  // The accepted socket closes as it leaves this iteration.
         }
         ++active;
-        asio::co_spawn(acceptor.get_executor(), serve(std::move(socket), cache, timeout, control),
+        asio::co_spawn(acceptor.get_executor(), serve(std::move(socket), cache, timeout, control, workers),
             [&active](std::exception_ptr error) {
                 --active;
                 if (error) {
@@ -205,7 +216,10 @@ int main(int argc, char** argv) {
         const auto count = argc > 4 ? number(argv[4], 1, std::numeric_limits<std::size_t>::max()) : 1024;
         const auto timeout_ms = argc > 5 ? number(argv[5], 1, std::numeric_limits<int>::max()) : 30000;
 
-        kvcache::CacheManager cache(block_size, count);
+        const char* cold_dir = std::getenv("KVFABRIC_SSD_DIR");
+        const char* slots = std::getenv("KVFABRIC_SSD_SLOTS");
+        const auto cold_slots = slots ? number(slots, 1, std::numeric_limits<std::size_t>::max() - count) : 0;
+        kvcache::CacheManager cache(block_size, count, cold_dir ? cold_dir : "", cold_slots);
         std::size_t active = 0;
         asio::io_context io(1);
         tcp::acceptor acceptor(io, {address, static_cast<unsigned short>(port)});
@@ -214,11 +228,14 @@ int main(int argc, char** argv) {
             if (block_size > wire::max_body - 8 - 36) throw std::invalid_argument("page exceeds cluster frame limit");
             if (address.is_unspecified()) throw std::invalid_argument("cluster nodes require a reachable numeric address");
             control = std::make_unique<kvcache::NodeControl>(master, node, address.to_string(),
-                        acceptor.local_endpoint().port(), block_size, count);
+                        acceptor.local_endpoint().port(), block_size, count + cold_slots);
         }
+        // One serialized worker per tiered node keeps blocking file I/O off the network executor.
+        std::unique_ptr<asio::thread_pool> workers;
+        if (cold_slots) workers = std::make_unique<asio::thread_pool>(1);
         asio::signal_set signals(io, SIGINT, SIGTERM);
         signals.async_wait([&io](auto, int) { io.stop(); });
-        asio::co_spawn(io, accept_clients(acceptor, cache, std::chrono::milliseconds(timeout_ms), active, control.get()),
+        asio::co_spawn(io, accept_clients(acceptor, cache, std::chrono::milliseconds(timeout_ms), active, control.get(), workers.get()),
             [&io](std::exception_ptr error) {
                 if (error) std::rethrow_exception(error);
                 io.stop();

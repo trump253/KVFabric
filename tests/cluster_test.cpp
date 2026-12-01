@@ -89,12 +89,40 @@ void run(const std::string& endpoint, int first_pid) {
     std::cout << "cluster: slots 32:64, capacity placement " << first_count << ":" << n-first_count
               << ", checked " << n << " pages before/after offline; reservation/commit/expiry passed\n";
 }
+void cold(const std::string& endpoint) {
+    ClusterClient client(endpoint);
+    auto directory = directory_stub(endpoint);
+    const std::array<std::string, 4> keys{"ssd-a", "ssd-b", "ssd-c", "ssd-d"};
+    std::array<std::vector<std::byte>, 4> values;
+    std::vector<PutPage> writes;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        values[i].assign(512, static_cast<std::byte>(i + 1));
+        writes.push_back({keys[i], values[i]});
+    }
+    const auto stored = client.put(std::span(writes).first(3));
+    check(std::ranges::all_of(stored, [](auto& r) { return r.status == TransferStatus::ok; }),
+          "three tiered reservations failed");
+    check(client.get(std::span(keys).first(1))[0].data == values[0], "cold read/promotion failed");
+    check(client.put(std::span(writes).last(1))[0].status == TransferStatus::ok, "cold eviction failed");
+    check(locate(*directory, std::span(keys).subspan(1, 1)).rows(0).state() == ctl::MISS,
+          "master retained evicted cold key");
+
+    // D stays pinned through the batch. A and C use the two scratch slots.
+    const std::array reads{keys[3], keys[0], keys[2], keys[0]};
+    auto result = client.get(reads);
+    check(result[0].data == values[3] && result[1].data == values[0] && result[2].data == values[2],
+          "cold fallback failed");
+    check(result[3].status == TransferStatus::no_capacity, "scratch capacity not enforced");
+    check(client.get(std::span(keys).first(1))[0].data == values[0], "cold retry failed");
+    std::cout << "cold: 1 hot + 2 cold; promotion, eviction notification and bounded reads passed\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc != 3) return 2;
-        run(argv[1], std::stoi(argv[2]));
+        if (std::string_view(argv[2]) == "cold") cold(argv[1]);
+        else run(argv[1], std::stoi(argv[2]));
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;
     }

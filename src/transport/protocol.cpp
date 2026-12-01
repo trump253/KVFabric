@@ -63,8 +63,8 @@ bool allowed_reply(Op op, TransferStatus status) {
         case TransferStatus::miss: return op == Op::get || op == Op::exists;
         case TransferStatus::too_large: return op == Op::get;
         case TransferStatus::already_present:
-        case TransferStatus::invalid_page:
-        case TransferStatus::no_capacity: return op == Op::put;
+        case TransferStatus::invalid_page: return op == Op::put;
+        case TransferStatus::no_capacity: return op == Op::put || op == Op::get;
     }
     return false;
 }
