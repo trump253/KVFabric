@@ -1,0 +1,35 @@
+SGLang 0.5.10 hybrid HiCache write-through ordering
+SPDX-License-Identifier: Apache-2.0
+The complete license is included at licenses/SGLang-Apache-2.0.txt in KVFabric.
+
+Adapted for the 0.5.10 HybridCacheController by KVFabric.
+Original SGLang changes (SGLang contributors, Apache-2.0):
+https://github.com/sgl-project/sglang/blob/1519acf37c23f2189adb93f57ca9cd2db1bebf18/LICENSE
+https://github.com/sgl-project/sglang/commit/f75232cb42a80a267f56e5547ace5c35a648e39c
+https://github.com/sgl-project/sglang/commit/3b0003dac15f32b27cf247c5da555edf459a2e3f
+Apply from the isolated SGLang environment's site-packages directory with patch -p1.
+
+--- a/sglang/srt/managers/scheduler.py
++++ b/sglang/srt/managers/scheduler.py
+@@ -786,4 +786,5 @@
+                         params=params, server_args=server_args
+                     )
++                    self.tree_cache.cache_controller.write_fence_stream = self.forward_stream
+                 else:
+                     from sglang.srt.mem_cache.hiradix_cache import HiRadixCache
+--- a/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py
++++ b/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py
+@@ -165,4 +165,5 @@
+         transfer_layer_num: Optional[int] = None,
+     ):
++        self.write_fence_stream = None
+         startup_storage_backend = storage_backend
+         super().__init__(
+@@ -260,4 +261,7 @@
+         with device_module.stream(self.write_stream):
+             start_event.wait(self.write_stream)
++            # The overlap scheduler may submit a backup during the producer forward.
++            if self.write_fence_stream is not None:
++                self.write_stream.wait_stream(self.write_fence_stream)
+             self.mem_pool_host.backup_from_device_all_layer(
+                 self.mem_pool_device,
