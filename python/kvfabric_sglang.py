@@ -6,7 +6,7 @@ import logging
 
 import torch
 from sglang.srt.mem_cache.hicache_storage import (
-    HiCacheStorage, PoolHitPolicy, PoolName, PoolTransferResult,
+    HiCacheStorage, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult,
 )
 
 from kvfabric_native import ClusterClient
@@ -20,8 +20,8 @@ class KVFabricStorage(HiCacheStorage):
         extra = storage_config.extra_config
         if (storage_config.tp_size, storage_config.pp_size) != (1, 1):
             raise ValueError("KVFabric HiCache requires TP=PP=1")
-        if extra.get("interface_v1"):
-            raise ValueError("Use SGLang flat host pages with interface_v1=false")
+        if not extra.get("interface_v1"):
+            raise ValueError("Set interface_v1=true for whole-batch hybrid publication")
         self.client = ClusterClient(extra["master_endpoint"])
         self.model = storage_config.model_name
         self.revision = extra["model_revision"]
@@ -103,6 +103,10 @@ class KVFabricStorage(HiCacheStorage):
         return self.batch_exists([key]) == 1
 
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
+        # SGLang 0.5.10 loads the trailing GDN state before fetching KV in
+        # groups of 128. Return at most one group so v1 can publish all KV in
+        # one increment, at the precise boundary to which that state belongs.
+        keys = keys[:128]
         boundary = self.batch_exists(keys)
         counts = {PoolName.KV: boundary}
         for transfer in pool_transfers or []:
@@ -149,6 +153,8 @@ class KVFabricStorage(HiCacheStorage):
             pages = ([pool.get_data_page(i) for i in offsets] if write else
                      [pool.get_dummy_flat_data_page() for _ in offsets])
             complete = self._request(transfer.name, keys, pages, write)
+            if not write and transfer.name == PoolName.KV and not all(complete):
+                complete = [False] * len(keys)
             if not write:
                 for index, page, ok in zip(offsets, pages, complete, strict=True):
                     if ok:
@@ -157,6 +163,14 @@ class KVFabricStorage(HiCacheStorage):
             logger.debug("KVFabric %s %s completed %d of %d pages",
                          "put" if write else "get", transfer.name, sum(complete), len(keys))
         return results
+
+    def batch_get_v1(self, keys, host_indices, extra_info=None):
+        transfer = PoolTransfer(PoolName.KV, host_indices=host_indices, keys=keys)
+        return self._transfer_pools([transfer], False)[PoolName.KV]
+
+    def batch_set_v1(self, keys, host_indices, extra_info=None):
+        transfer = PoolTransfer(PoolName.KV, host_indices=host_indices, keys=keys)
+        return self._transfer_pools([transfer], True)[PoolName.KV]
 
     def batch_get_v2(self, transfers, extra_info=None):
         return self._transfer_pools(transfers, False)
