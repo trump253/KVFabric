@@ -36,3 +36,12 @@ CPU 实测使用两个独立的 vLLM SharedOffloadRegion，以相同哈希、不
 - 主 CPU 槽在 job 完成前由谁保证有效？
 - 一个混合模型的两个组有相同前缀哈希时如何区分数据？
 - 远端存在查询与真实读取之间发生淘汰时，哪一步拒绝发布不完整槽？
+
+### Qwen3.5-0.8B 跨进程 GPU 运行
+
+```sh
+CUDA_VISIBLE_DEVICES=0 PYTHONHASHSEED=0 python3 tests/vllm_tier_smoke.py \
+  "$PWD/build" /root/models/Qwen3.5-0.8B
+```
+
+2026-12-02，单 RTX 3090，TP=1、FP16、eager、输入 1,793 token、贪心生成 8 token。两个 vLLM Engine 顺序启动，每次创建新的 GPU cache 和 CPU mmap，外部集群保留。首个 Engine 记录 0 个 cached tokens，第二个记录 1,632 个，对应 3 个 544-token 对齐块。两次输出 ID 均为 `[271, 760, 2614, 369, 264, 1103, 314, 279]`。
