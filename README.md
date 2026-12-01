@@ -1,0 +1,43 @@
+# KVFabric
+
+KVFabric 的目标是为 SGLang HiCache 提供跨推理实例共享的 L3 KV Page 存储。目标架构由单 Master 和多个 Storage Server 组成。客户端通过 gRPC 向 Master 申请位置或查询目录，通过异步 TCP 与持有该页的节点交换数据。开发顺序、长期约定和各阶段验收条件见[《KVFabric 开发指南》](KVFabric-开发指南.md)。
+
+## 快速构建
+
+在仓库根目录运行以下命令。M0 用实际的固定块内存池编译 C++20 静态库 `kvfabric_storage`，本阶段只需要 CPU 工具链。
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+## M0 环境与依赖
+
+2026-12-01 在本机 Ubuntu 24.04.4 上核对。
+
+| 项目 | 本机结果 |
+| --- | --- |
+| 工具链 | GCC 13.3、CMake 4.2.3、Ninja 1.13.0、Git 2.43、Python 3.12.3 |
+| 计算资源 | 64 个逻辑 CPU、377 GiB 内存、2 张 RTX 3090（各 24 GiB），NVIDIA 驱动 570.172.08、`nvcc` 12.8.93 |
+| 工作区 | `/root/KVFabric` 是独立项目目录，与 `/workspace` 同处容器 overlay，可用约 260 GiB |
+| 挂载存储 | `/opt/data/private` 是可写 NFS 挂载，卷可用约 102 TiB。个人配额及数据保留期有待确认 |
+
+依赖随模块引入。M2 的 Boost.Asio 采用 Ubuntu 的 Boost 1.83 候选包，M3 的控制平面候选为 gRPC 1.51.1 和 Protobuf 3.21.12。M4 的 Python 绑定候选为 pybind11 2.11.1。SGLang 将使用与既有 vLLM 隔离的 Python 环境。`v0.5.19-cu129` 是待验证候选，待该驱动上完成 GPU 小模型推理再固定版本。
+
+### M0 复盘问题
+
+1. 一次跨节点的 KV Page 读取，哪些字节经过 Master，哪些字节直接从存储节点返回？
+2. 如何用快速构建命令确认纯 CPU 的 Storage Server 核心可独立编译？
+3. 容器重建后，哪些项目文件可以从同一 Git remote 恢复，哪些需要在目标机重新生成？
+
+## 参考源码与归属
+
+M0/M1 的 C++ 代码独立实现。以下链接固定本次阅读的提交，便于对照设计。
+
+| 来源 | 阅读重点及在 KVFabric 中的取舍 |
+| --- | --- |
+| CUDALM-Core · `3cff045` | BlockManager 从空闲表取还块，PagedKvPool 检查字节数再分配 GPU 存储。M1 沿用块号管理思路，在 DRAM 内以字节页保存数据。该提交根目录未见许可证。[BlockManager](https://github.com/trump253/cudalm-core/blob/3cff0455450d355a840404effd0a711540761e34/src/runtime/block_manager.cpp#L98-L139) · [PagedKvPool](https://github.com/trump253/cudalm-core/blob/3cff0455450d355a840404effd0a711540761e34/src/runtime/paged_kv_pool.cpp#L85-L116) |
+| Mooncake Store · `e891e3e` · Apache-2.0 | 分配器返回拥有缓冲区的句柄，析构时由存活的分配器回收空间。客户端向 Master 申请副本位置，完成写入后提交结果。M1 借鉴句柄回收和写完再发布的顺序。[AllocatedBuffer 析构](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/allocator.cpp#L98-L106) · [分配与回收](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/allocator.cpp#L313-L348) · [Client::Put](https://github.com/kvcache-ai/Mooncake/blob/e891e3e8805c029c4556bdff6eca6cf26fed77bb/mooncake-store/src/client_service.cpp#L2117-L2227) |
+| nano-mooncake · `ea051a5` | StoreClient 演示申请位置、传输和提交的调用链。原型的 BumpAllocator 只增长偏移，KVFabric 通过空闲表循环使用槽位。该提交源码树未见许可证，仅参考设计。[StoreClient.put](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/mooncake_store.py#L234-L271) · [BumpAllocator](https://github.com/chenwenxiaolive/nano-mooncake/blob/ea051a5299aea42db4ce14063ce9da6c4d0ce039/mooncake_store.py#L70-L87) |
+| InfiniStore · `e572c19` · Apache-2.0 | MemoryPool 按固定块从连续地址空间计算数据地址。服务端保活在途缓冲区，完成回调再更新 key 索引及 LRU。M1 采用固定页寻址与延迟发布。[MemoryPool](https://github.com/bytedance/InfiniStore/blob/e572c198da4dc2268b664353f3d8336a20fa9420/src/mempool.cpp#L55-L111) · [PTR 生命周期](https://github.com/bytedance/InfiniStore/blob/e572c198da4dc2268b664353f3d8336a20fa9420/src/infinistore.h#L23-L40) · [完成处理](https://github.com/bytedance/InfiniStore/blob/e572c198da4dc2268b664353f3d8336a20fa9420/src/infinistore.cpp#L405-L424) |
+| LMCache · `219a29e` · Apache-2.0 | MemoryObj 同时检查引用数和 pin 数来决定何时归还内存。M1 的只读句柄把使用期间的保活表达为 RAII 生命周期。[ref_count 与 pin](https://github.com/LMCache/LMCache/blob/219a29ea38082dba09ae2d20be1c847be34f1e1c/lmcache/v1/memory_management.py#L397-L446) |
