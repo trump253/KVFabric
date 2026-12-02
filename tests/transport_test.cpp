@@ -1,5 +1,6 @@
 #include "kvcache/tcp_client.h"
 #include "protocol.h"
+#include "transfer_engine.h"
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/read.hpp>
@@ -79,6 +80,41 @@ void test_competing_clients(std::uint16_t port, std::size_t page_size) {
     CHECK(local.second == remote.second && local.second == std::vector(page_size, winner));
 }
 
+asio::awaitable<void> test_transfer_progress() {
+    const auto executor = co_await asio::this_coro::executor;
+    tcp::acceptor listener(executor, {asio::ip::make_address(address), 0});
+    tcp::socket peer(executor);
+    peer.connect(listener.local_endpoint());
+    boost::beast::tcp_stream stream(listener.accept());
+    asio::write(peer, asio::buffer("abc", 3));
+    peer.shutdown(tcp::socket::shutdown_send);
+
+    TransferEngine tcp_engine(stream);
+    std::string target(6, '?');
+    const std::array reads{asio::mutable_buffer(target.data(), 2),
+                           asio::mutable_buffer(target.data() + 2, 4)};
+    try {
+        co_await tcp_engine.receive(reads);
+        throw std::runtime_error("incomplete TCP transfer succeeded");
+    } catch (const TcpTransferError& error) {
+        CHECK(error.code() == asio::error::eof);
+        CHECK(error.completed_buffers == 1 && error.partial_bytes == 1);
+        CHECK(target == "abc???");
+    }
+
+    std::array<std::byte, 3> region{};
+    TransferEngine shm_engine(region);
+    const std::array writes{asio::const_buffer("ab", 2), asio::const_buffer("cd", 2)};
+    try {
+        co_await shm_engine.send(writes);
+        throw std::runtime_error("oversize shared-memory transfer succeeded");
+    } catch (const std::length_error&) {
+        CHECK(std::ranges::all_of(region, [](auto byte) { return byte == std::byte{}; }));
+    }
+    co_await shm_engine.send(std::span(writes).first(1));
+    CHECK(region[0] == std::byte{'a'} && region[1] == std::byte{'b'});
+}
+
 void test_interrupted_put(std::uint16_t port, std::uint32_t page_size, bool disconnect) {
     const std::string key = disconnect ? "interrupted" : "stalled";
     const auto key_size = static_cast<std::uint32_t>(key.size());
@@ -156,6 +192,10 @@ int main(int argc, char** argv) {
             std::cout << "Passed in-flight GET pin and slot reuse after disconnect\n";
             return 0;
         }
+        asio::io_context io;
+        auto progress = asio::co_spawn(io, test_transfer_progress(), asio::bind_executor(io.get_executor(), asio::use_future));
+        io.run();
+        progress.get();
         test_batches(port, page_size);
         test_competing_clients(port, page_size);
         test_interrupted_put(port, page_size, true);
