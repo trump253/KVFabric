@@ -1,5 +1,6 @@
 #include "kvcache/tcp_client.h"
 #include "protocol.h"
+#include "transfer_engine.h"
 
 #include <boost/asio.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
@@ -67,10 +68,12 @@ struct TcpClient::Connection {
             co_await stream.async_connect(endpoint, asio::use_awaitable);
             stream.socket().set_option(tcp::no_delay(true));
         }
-        co_await asio::async_write(stream, buffers, asio::use_awaitable);
+        TransferEngine transport(stream);
+        co_await transport.send(buffers);
 
         wire::HeaderBytes reply_bytes;
-        co_await asio::async_read(stream, asio::buffer(reply_bytes), asio::use_awaitable);
+        const asio::mutable_buffer reply_header = asio::buffer(reply_bytes);
+        co_await transport.receive(std::span(&reply_header, 1));
         const auto reply = wire::decode_header(reply_bytes, true);
         if (reply.op != request.op || reply.id != request.id || reply.count != request.count) {
             throw std::runtime_error("TCP response does not match request");
@@ -82,7 +85,8 @@ struct TcpClient::Connection {
             capacity = reply.body_size;
         }
         std::span body(scratch.get(), reply.body_size);
-        co_await asio::async_read(stream, asio::buffer(body.data(), body.size()), asio::use_awaitable);
+        const asio::mutable_buffer payload(body.data(), body.size());
+        co_await transport.receive(std::span(&payload, 1));
         const auto decoded = wire::decode_reply(reply, body);
         std::vector<PageResult> result(decoded.size());
         for (std::size_t i = 0; i < decoded.size(); ++i) {

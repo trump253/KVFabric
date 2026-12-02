@@ -1,8 +1,13 @@
 #include "kvcache/cluster_client.h"
+#include "transfer_engine.h"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -78,9 +83,57 @@ std::vector<bool> exists_many(ClusterClient& client, const std::vector<std::stri
     return hits;
 }
 
+// Storage exchanges use this same stream backend with KVF1 framing. The PD
+// workers frame and validate a complete tensor batch with their own manifest.
+void transfer_buffers(const py::sequence& objects, bool write, int fd,
+                      py::object region, int timeout_ms) {
+    namespace asio = boost::asio;
+    if ((fd >= 0) == !region.is_none() || timeout_ms <= 0)
+        throw py::value_error("specify one connected socket or mapped region and a positive timeout");
+    const auto count = objects.size();
+    Buffers pages(count), mapping(1);
+    pages.acquire(objects, !write);
+    if (!region.is_none()) mapping.acquire(py::make_tuple(region), write);
+    py::gil_scoped_release release;
+    asio::io_context io;
+    std::optional<boost::beast::tcp_stream> stream;
+    std::optional<TransferEngine> engine;
+    if (fd >= 0) {
+        stream.emplace(io);
+        const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) throw std::system_error(errno, std::generic_category(), "duplicate TCP socket");
+        boost::system::error_code ec;
+        stream->socket().assign(asio::ip::tcp::v4(), copy, ec);
+        if (ec) {
+            close(copy);
+            throw boost::system::system_error(ec);
+        }
+        stream->expires_after(std::chrono::milliseconds(timeout_ms));
+        engine.emplace(*stream);
+    } else {
+        engine.emplace(mapping[0]);
+    }
+    if (write) {
+        std::vector<asio::const_buffer> buffers;
+        for (size_t i = 0; i < count; ++i) buffers.emplace_back(pages[i].data(), pages[i].size());
+        auto done = asio::co_spawn(io, engine->send(buffers), asio::bind_executor(io.get_executor(), asio::use_future));
+        io.run();
+        done.get();
+    } else {
+        std::vector<asio::mutable_buffer> buffers;
+        for (size_t i = 0; i < count; ++i) buffers.emplace_back(pages[i].data(), pages[i].size());
+        auto done = asio::co_spawn(io, engine->receive(buffers), asio::bind_executor(io.get_executor(), asio::use_future));
+        io.run();
+        done.get();
+    }
+}
+
 }  // namespace
 
 PYBIND11_MODULE(kvfabric_native, m) {
+    m.def("transfer_buffers", &transfer_buffers, py::arg("buffers"), py::kw_only(),
+          py::arg("write"), py::arg("socket_fd") = -1, py::arg("region") = py::none(),
+          py::arg("timeout_ms") = 30000);
     py::class_<ClusterClient>(m, "ClusterClient")
         .def(py::init<std::string, std::size_t>(), py::arg("master_endpoint"), py::arg("connections_per_node") = 1)
         .def("put_many", &put_many, py::arg("keys"), py::arg("pages"))
