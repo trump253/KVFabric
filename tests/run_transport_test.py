@@ -66,7 +66,7 @@ def parallel_put(test, endpoint):
                 conn = peers.enter_context(listener.accept()[0])
                 conn.settimeout(3)
                 if not conn.recv(1):
-                    raise RuntimeError("Node disconnected before sending its PUT")
+                    raise RuntimeError("Client disconnected before sending its PUT")
             peers.close()
             if proc.wait(timeout=5):
                 raise RuntimeError("Cross-node PUT failed")
