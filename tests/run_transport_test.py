@@ -11,7 +11,8 @@ import tempfile
 
 def run(server_exe, test_exe, page_size, block_count, timeout_ms, *test_args):
     with subprocess.Popen(
-        [server_exe, "127.0.0.1", "0", str(page_size), str(block_count), str(timeout_ms)],
+        [server_exe, "127.0.0.1", "0", str(page_size), str(block_count), str(timeout_ms),
+         "--io-threads", "4", "--shards", str(min(2, block_count))],
         stdout=subprocess.PIPE,
         text=True,
     ) as server:
@@ -83,7 +84,8 @@ def cluster(master, server, test, hot=False):
         nodes = []
         for node, slots in (("a", 32), ("b", 64)):
             proc, _ = stack.enter_context(listening(
-                [server, "127.0.0.1", "0", "256", str(slots), "--master", endpoint, "--node", node]))
+                [server, "127.0.0.1", "0", "256", str(slots), "--master", endpoint, "--node", node,
+                 "--io-threads", "2", "--workers", "4"]))
             nodes.append(proc)
         args = [test, endpoint, str(nodes[0].pid)]
         if hot:

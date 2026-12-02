@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <functional>
 #include <limits>
+#include <vector>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -95,6 +97,27 @@ void test_pinned_lifetime() {
     CHECK(std::ranges::equal(survivor.bytes(), bytes("aaaa")));
 }
 
+void test_shard_capacity() {
+    CacheManager cache(4, 3, {}, 0, 2);
+    std::array<std::vector<std::string>, 2> keys;
+    for (int i = 0; keys[0].size() < 3 || keys[1].empty(); ++i) {
+        auto key = std::to_string(i);
+        keys[std::hash<std::string>{}(key) % 2].push_back(key);
+    }
+    const auto& busy = keys[0];  // two hot slots here, one in the other shard
+    CHECK(cache.put(busy[0], bytes("aaaa")) == PutResult::stored);
+    CHECK(cache.put(busy[1], bytes("bbbb")) == PutResult::stored);
+    auto first = cache.get(busy[0]);
+    auto second = cache.get(busy[1]);
+    CHECK(cache.put(busy[2], bytes("cccc")) == PutResult::no_capacity);
+    CHECK(cache.put(keys[1][0], bytes("dddd")) == PutResult::stored);
+    second = {};
+    std::string evicted;
+    CHECK(cache.put(busy[2], bytes("cccc"), &evicted) == PutResult::stored);
+    CHECK(evicted == busy[1] && !cache.contains(evicted));
+    CHECK(std::ranges::equal(first.bytes(), bytes("aaaa")));
+}
+
 void test_concurrent_publication() {
     constexpr std::size_t writers = 4;
     using Page = std::array<std::byte, 4096>;
@@ -132,6 +155,7 @@ int main() {
     test_pool();
     test_publication_and_lru();
     test_pinned_lifetime();
+    test_shard_capacity();
     test_concurrent_publication();
     std::cout << "Passed pool, publication/LRU, pinned lifetime and concurrent publication\n";
 }

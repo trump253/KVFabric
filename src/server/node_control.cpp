@@ -1,5 +1,6 @@
 #include "node_control.h"
 #include "kvcache/tcp_client.h"
+#include <bitset>
 #include <iostream>
 
 namespace kvcache {
@@ -58,6 +59,17 @@ void NodeControl::heartbeat() {
         std::lock_guard lock(drop_mutex_);
         for (const auto& removed : drops.events()) pending_drops_.erase(removed.ticket());
     }
+}
+
+std::vector<std::unique_lock<std::mutex>> NodeControl::lock_writes(const ctl::Updates& checks) {
+    std::bitset<writer_stripes> needed;
+    for (const auto& e : checks.events())
+        needed.set(std::hash<std::string>{}(e.ticket()) % writer_locks_.size());
+    std::vector<std::unique_lock<std::mutex>> held;
+    held.reserve(needed.count());
+    for (std::size_t i = 0; i < needed.size(); ++i)
+        if (needed[i]) held.emplace_back(writer_locks_[i]); // consistent order across batches
+    return held;
 }
 
 ctl::Updates NodeControl::batch() const {
