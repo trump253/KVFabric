@@ -33,6 +33,7 @@ def generate(url, tokens):
         raise RuntimeError(f"incomplete response: {last}")
     meta = last["meta_info"]
     return {"ids": last["output_ids"], "cached": meta["cached_tokens"],
+            "elapsed_ms": round(1000 * (time.monotonic() - start), 3),
             "sources": meta.get("cached_tokens_details") or {}, "ttft_ms": round(ttft, 3)}
 
 
@@ -85,32 +86,46 @@ def main():
     parser.add_argument("--seed", type=int, default=1281)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--prefix", type=int, default=512)
-    parser.add_argument("--workload", choices=["random", "text"], default="random")
+    parser.add_argument("--prefixes", nargs="+", type=int, help="cycle these lengths across trials")
+    parser.add_argument("--workload", choices=["random", "text", "mixed"], default="random")
+    parser.add_argument("--expected-storage", nargs="+", type=int, metavar="TOKENS",
+                        help="expected L3 tokens per trial (cycled); defaults to the whole prefix")
     args = parser.parse_args()
-    if args.trials < 1 or args.prefix < 64 or args.prefix % 64:
+    lengths = args.prefixes or [args.prefix]
+    if args.trials < 1 or any(n < 64 or n % 64 for n in lengths):
         parser.error("use positive trials and prefix length in multiples of 64")
     with http.open(args.reader + "/model_info", timeout=10) as response:
         model = json.load(response)["model_path"]
     tokenizer = None
-    if args.workload == "text":
+    if args.workload != "random":
         from tokenizers import Tokenizer
         tokenizer = Tokenizer.from_file(str(Path(model) / "tokenizer.json"))
     settings = {"model": model, "trials": args.trials, "prefix": args.prefix,
                 "seed": args.seed, "workload": args.workload}
+    if args.prefixes:
+        settings["prefixes"] = lengths
     if args.mode == "compare":
         reference = json.loads(args.baseline.read_text())
         if reference["settings"] != settings:
             raise ValueError("baseline settings differ from reader settings")
     # Warm up each worker on a disjoint prefix without populating the reader's test keys.
     warmup_seed = args.seed - (2 if args.mode == "produce" else 1)
-    generate(args.reader, prompt(warmup_seed, args.prefix) + [19, 27])
+    # A text-only first forward also warms a fresh server with --skip-server-warmup.
+    generate(args.reader, [13, 89, 381, 17])
+    generate(args.reader, prompt(warmup_seed, max(lengths)) + [19, 27])
     if args.producer:
-        generate(args.producer, prompt(args.seed - 2, args.prefix) + [19, 27])
+        generate(args.producer, [13, 89, 381, 17])
+        generate(args.producer, prompt(args.seed - 2, max(lengths)) + [19, 27])
     rows = []
     failures = 0
     for i in range(args.trials):
         seed = args.seed + i
-        a, b = inputs(seed, args.prefix, tokenizer)
+        length = lengths[i % len(lengths)]
+        expected = args.expected_storage[i % len(args.expected_storage)] if args.expected_storage else length
+        if not 0 <= expected <= length or expected % 64:
+            parser.error("expected L3 tokens must be page-aligned and within the prefix")
+        text = args.workload == "text" or (args.workload == "mixed" and i % 2 == 1)
+        a, b = inputs(seed, length, tokenizer if text else None)
         if args.mode == "baseline":
             cold = generate(args.reader, b)
             warm = generate(args.reader, b)
@@ -120,27 +135,28 @@ def main():
             prime = generate(args.reader, a)
             branch = generate(args.reader, b)
             good_cache = (cold["cached"] == prime["cached"] == 0
-                          and warm["cached"] == branch["cached"] == args.prefix)
+                          and warm["cached"] == branch["cached"] == length)
             equal = cold["ids"] == warm["ids"]
             row = {"seed": seed, "cold": cold, "warm": warm, "branch": branch,
                    "valid_cache": good_cache, "warm_matches_cold": equal}
             failures += not (good_cache and equal and branch["ids"] == cold["ids"])
         elif args.mode == "produce":
-            row = {"seed": seed, "writer": confirm_backup(args.reader, a, args.prefix)}
+            row = {"seed": seed, "writer": confirm_backup(args.reader, a, length)}
         else:
             if args.producer:
-                confirm_backup(args.producer, a, args.prefix)
+                confirm_backup(args.producer, a, length)
             before = counter(args.reader, "sglang:prefetched_tokens_total")
             result = generate(args.reader, b)
             loaded = int(counter(args.reader, "sglang:prefetched_tokens_total") - before)
             native = reference["rows"][i]
             matches = {k: result["ids"] == native[k]["ids"] for k in ("cold", "warm", "branch")}
             source = result["sources"]
-            stored = (loaded == source.get("storage") == args.prefix and source.get("device") == 0
-                      and source.get("host") == 0)
+            stored = (loaded == result["cached"] == source.get("storage", 0) == expected
+                      and source.get("device", 0) == source.get("host", 0) == 0)
             row = {"seed": seed, "l3": result, "loaded_tokens": loaded,
                    "valid_source": stored, "matches": matches}
             failures += not (stored and all(matches.values()))
+        row.update(prefix=length, workload="text" if text else "random")
         rows.append(row)
         print(json.dumps(row), flush=True)
     if args.mode == "baseline":

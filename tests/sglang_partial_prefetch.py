@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
-from kvfabric_sglang import KVFabricStorage
+from kvfabric_sglang import KVFabricStorage, PrefixCost
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController, PrefetchOperation,
@@ -14,6 +14,7 @@ def main():
     # Native storage is the only injected fault: lookup sees all pages, then
     # the middle KV page disappears. Use the installed controller's real code.
     backend = KVFabricStorage.__new__(KVFabricStorage)
+    backend.cost = None
     backend.block_bytes = 4
     backend.sizes = {PoolName.KV: 4, PoolName.MAMBA: 4}
     backend.namespaces = {PoolName.KV: "kv", PoolName.MAMBA: "gdn"}
@@ -40,6 +41,21 @@ def main():
                             keys=["last"], hit_policy=PoolHitPolicy.TRAILING_PAGES)
     assert backend.batch_exists_v2(hashes, [transfer]).kv_hit_pages == 3
     assert backend.batch_exists_v2(["x"] * 140, [transfer]).kv_hit_pages == 128
+    # Only the second KV page has a checkpoint: score two pages, even if all
+    # three KV pages are present. One early GDN miss still permits the later hit.
+    backend.client.exists_many.side_effect = lambda keys: [
+        not key.startswith("gdn/") or key == "gdn/middle/0" for key in keys
+    ]
+    backend.cost = PrefixCost(dict(prefill_ms_per_token=1, load_mib_per_second=1000,
+                                   load_fixed_ms=2.5, admit_checkpoints=True))
+    assert backend.batch_exists_v2(hashes, [transfer]).kv_hit_pages == 0
+    assert not backend.cost.skip_checkpoint("last")
+    backend.batch_exists_v2(["first"], [transfer])
+    assert backend.batch_set_v2([PoolTransfer(PoolName.MAMBA, keys=["first"])]) == {PoolName.MAMBA: [False]}
+    backend.cost.fixed_ms = 1
+    assert backend.batch_exists_v2(hashes, [transfer]).kv_hit_pages == 2
+    backend.cost = None
+    backend.client.exists_many.side_effect = lambda keys: [True] * len(keys)
     missing.add("kv/middle/0")
     op = PrefetchOperation("read", torch.arange(3), [1, 2, 3], pool_transfers=[transfer])
     op.hash_value = hashes

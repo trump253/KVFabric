@@ -3,6 +3,9 @@
 import hashlib
 import json
 import logging
+import math
+from collections import OrderedDict
+from threading import Lock
 
 import torch
 from sglang.srt.mem_cache.hicache_storage import (
@@ -13,6 +16,41 @@ from kvfabric_native import ClusterClient
 
 
 logger = logging.getLogger(__name__)
+
+
+class PrefixCost:
+    """Deployment-specific estimates for the incremental prefix beyond L1/L2."""
+
+    def __init__(self, config):
+        self.prefill_ms = float(config["prefill_ms_per_token"])
+        self.bandwidth = float(config["load_mib_per_second"])
+        self.fixed_ms = float(config["load_fixed_ms"])
+        self.margin_ms = float(config.get("margin_ms", 0))
+        values = (self.prefill_ms, self.bandwidth, self.fixed_ms, self.margin_ms)
+        if (not all(math.isfinite(v) for v in values) or min(values) < 0
+                or min(self.prefill_ms, self.bandwidth) == 0):
+            raise ValueError("invalid prefill or transfer cost calibration")
+        self.admit_checkpoints = config.get("admit_checkpoints", False)
+        if not isinstance(self.admit_checkpoints, bool):
+            raise ValueError("admit_checkpoints must be boolean")
+        # Lookup and write-through run on different SGLang threads.
+        self.skipped = OrderedDict()
+        self.lock = Lock()
+
+    def estimate(self, tokens, nbytes):
+        return tokens * self.prefill_ms, self.fixed_ms + nbytes / 2**20 * 1000 / self.bandwidth
+
+    def remember(self, key, saved, load):
+        with self.lock:
+            self.skipped.pop(key, None)
+            if saved <= load + self.margin_ms:
+                self.skipped[key] = None
+                if len(self.skipped) > 1024:
+                    self.skipped.popitem(last=False)
+
+    def skip_checkpoint(self, key):
+        with self.lock:
+            return key in self.skipped
 
 
 class KVFabricStorage(HiCacheStorage):
@@ -30,6 +68,7 @@ class KVFabricStorage(HiCacheStorage):
             raise ValueError("provide a checkpoint revision and a valid storage block size")
         self.namespaces = {}
         self.sizes = {}
+        self.cost = PrefixCost(extra["cost_model"]) if "cost_model" in extra else None
 
     def register_mem_pool_host(self, pool):
         super().register_mem_pool_host(pool)
@@ -50,8 +89,11 @@ class KVFabricStorage(HiCacheStorage):
         self.namespaces[name] = hashlib.sha256(json.dumps(record).encode()).hexdigest()
         self.sizes[name] = pool.page_size * pool.get_size_per_token()
 
+    def _blocks_per_page(self, name):
+        return (self.sizes[name] + self.block_bytes - 1) // self.block_bytes
+
     def _chunks(self, name, keys):
-        count = (self.sizes[name] + self.block_bytes - 1) // self.block_bytes
+        count = self._blocks_per_page(name)
         prefix = self.namespaces[name]
         return [f"{prefix}/{key}/{i}" for key in keys for i in range(count)], count
 
@@ -102,14 +144,29 @@ class KVFabricStorage(HiCacheStorage):
     def exists(self, key):
         return self.batch_exists([key]) == 1
 
+    def _prefix_cost(self, pages, transfers):
+        blocks = pages * self._blocks_per_page(PoolName.KV)
+        for transfer in transfers:
+            count = (min(pages, max(1, len(transfer.keys or [])))
+                     if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES else pages)
+            blocks += count * self._blocks_per_page(transfer.name)
+        nbytes = blocks * self.block_bytes
+        tokens = pages * self.registered_pools[PoolName.KV].page_size
+        saved, load = self.cost.estimate(tokens, nbytes)
+        return tokens, nbytes, saved, load
+
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
         # SGLang 0.5.10 loads the trailing GDN state before fetching KV in
         # groups of 128. Return at most one group so v1 can publish all KV in
         # one increment, at the precise boundary to which that state belongs.
+        transfers = pool_transfers or []
+        if (self.cost and self.cost.admit_checkpoints and 0 < len(keys) <= 128
+                and any(t.name == PoolName.MAMBA for t in transfers)):
+            _, _, saved, load = self._prefix_cost(len(keys), transfers)
+            self.cost.remember(keys[-1], saved, load)
         keys = keys[:128]
         boundary = self.batch_exists(keys)
-        counts = {PoolName.KV: boundary}
-        for transfer in pool_transfers or []:
+        for transfer in transfers:
             found = self._request(transfer.name, keys[:boundary])
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 # A GDN checkpoint belongs to the last usable prompt page.
@@ -118,7 +175,15 @@ class KVFabricStorage(HiCacheStorage):
                     boundary -= 1
             else:
                 boundary = next((i for i, present in enumerate(found) if not present), boundary)
-            counts[transfer.name] = boundary
+        if self.cost and boundary:
+            tokens, size, saved, load = self._prefix_cost(boundary, transfers)
+            read = saved > load + self.cost.margin_ms
+            logger.info("KVFabric cost tokens=%d bytes=%d saved_ms=%.2f load_ms=%.2f read=%s",
+                        tokens, size, saved, load, read)
+            if not read:
+                boundary = 0
+        counts = {t.name: boundary for t in transfers}
+        counts[PoolName.KV] = boundary
         return PoolTransferResult(boundary, counts)
 
     def batch_get(self, keys, target_locations=None, target_sizes=None):
@@ -145,6 +210,11 @@ class KVFabricStorage(HiCacheStorage):
         for transfer in transfers:
             pool = self.registered_pools[transfer.name]
             keys = transfer.keys or []
+            if (write and self.cost and self.cost.admit_checkpoints and transfer.name == PoolName.MAMBA
+                    and len(keys) == 1 and self.cost.skip_checkpoint(keys[0])):
+                logger.info("KVFabric declined GDN checkpoint %s", keys[0])
+                results[transfer.name] = [False]
+                continue
             indices = transfer.host_indices
             if indices is None or indices.numel() != len(keys) * pool.page_size:
                 results[transfer.name] = [False] * len(keys)
