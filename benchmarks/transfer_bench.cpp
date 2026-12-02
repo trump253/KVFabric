@@ -88,7 +88,7 @@ struct WorkingSet {
     std::vector<double> gets_us, puts_us;
 };
 
-double percentile(std::vector<double>& sorted, double q) {
+double percentile(const std::vector<double>& sorted, double q) {
     return sorted.empty() ? 0 : sorted[static_cast<size_t>(std::ceil(q * sorted.size())) - 1];
 }
 
@@ -105,6 +105,7 @@ void measure(ClientFor client_for, size_t bytes, size_t batch, size_t iterations
     }
     // Declared after the futures so destruction wakes waiting threads if launching fails.
     std::vector<std::future<void>> workers;
+    workers.reserve(clients);
     std::promise<void> start;
     auto gate = start.get_future().share();
     for (size_t i = 0; i < clients; ++i) {
