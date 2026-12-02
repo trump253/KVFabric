@@ -1,6 +1,6 @@
 # KVFabric
 
-KVFabric 为推理进程提供共享 L3 缓存。单 Master 通过 gRPC 管理节点、对象目录、预留和提交。KV 页在客户端和 Storage Server 之间直接通过 Boost.Asio TCP 传输。每个节点有独立的固定块 DRAM 池，可选固定槽位冷文件。长期约定见[《KVFabric 开发指南》](KVFabric-开发指南.md)。
+KVFabric 为推理进程提供共享 L3 缓存。单 Master 通过 gRPC 管理节点、对象目录、预留和提交。KV 页在客户端和 Storage Server 之间直接通过 Boost.Asio TCP 传输。每个节点有独立的固定块 DRAM 池，可选固定槽位冷文件。开发约定与各阶段验收条件见[《KVFabric 开发指南》](KVFabric-开发指南.md)和[《KVFabric 扩展开发指南》](KVFabric-扩展开发指南.md)。
 
 ## 构建与运行
 

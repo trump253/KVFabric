@@ -1,0 +1,13 @@
+请在当前 qwen38-vllm（2×RTX 3090）的 KVFabric 既有仓库中继续开发 M7～M10。先完整阅读随消息附件的《KVFabric 扩展开发指南》、仓库现有《KVFabric 开发指南》、AGENTS.md、README 和 M3/M4/M6、性能及 PD Handoff 文档，核对实际 Git 状态和当前实现。
+
+我已经完成 CUDALM-Core（C++/CUDA 原生推理引擎）、NibbleLinear（W4A16 CUDA 算子），学习过 llfcchat，现有 KVFabric 已完成 M0～M6、热点副本、vLLM 接入和 PD Handoff 原型。项目同时面向传统 C++ 开发、AI Infra、推理优化与高性能计算求职，目标保持类似 nano-vLLM 的完整、紧凑、简单易读、可学习、可维护的工程。
+
+你负责参考项目具体源码阅读与提炼、开发实现、构建、调试、必要验证和性能优化。我负责理解消化、审查和把控路线。每个阶段收尾时给我可复现的命令、核心调用链、关键源码、资源生命周期及真实实验结果，附少量面试学习问题。复用已有实现，记录外部源码的出处、commit、许可和具体改动。严格控制不必要的架构、抽象、代码、辅助脚本、测试和报告规模，采用少量关键正确性检查及真实 Benchmark，保持组织、变量命名、所有权和并发边界清晰。
+
+已确认扩展顺序：
+M7：qwen38-vllm 与 moss-qwen 两台机器的真实跨机部署及性能基线。qwen38-vllm（2×3090）运行单 Master、一个 Storage Server、客户端及现有 SGLang Workers；moss-qwen（2×2080 Ti）运行另一个 Storage Server。优先使用两端已有 Linux 环境，直接编译部署，确认两端实际可达网络地址及服务端点。利用现有代码验证远端读写、提交和缓存恢复，扩展原 Benchmark 支持可配置的远程地址和 ClusterClient，并记录单机单节点、同机双节点、远端单节点、跨机双节点的代表性数据及 CPU/网络瓶颈。同时使用 qwen38-vllm 的兼容 SGLang 环境完成实际远端 L3 缓存复用验证。Desktop、Laptop 多节点与 Docker 容器化作为后续扩展。
+M8：高并发 C++ 服务端优化。逐步实现多线程 Asio Reactor、Sharded CacheManager、分片锁和 LRU、连接池与有界队列，依据 M7 Profiling 深入控制 RPC、读写调度、流水线、复制等实际瓶颈。保留可对照的原有配置，验证多核扩展、并发正确性和尾延迟。
+M9：成本感知 KV Cache 调度。基于真实 Prefill 节省时间与 L3 读取/恢复成本，估计是否有收益并决定是否读取缓存。注意 Qwen3.5 的 KV 与 GDN checkpoint 边界，验证正确性、准入及价值感知的简单缓存策略，在 SGLang 中测量混合前缀负载的 TTFT 和吞吐，保留原生及默认 L3 的对照。
+M10：提炼实际复用的 Transfer Engine，复用 TCP Backend，并实现同机 Shared Memory Backend；优化现有 PD Handoff 的状态序列化、中间存储转发及 Buffer 生命周期，支持小规模真实 Tensor 直接交接、完成确认及结果验证。按实际 CUDA 环境研究 Pinned Host Buffer 及分块传输，具备条件时验证 qwen38-vllm 与 moss-qwen 的跨机 PD。io_uring、Desktop/Laptop Docker 多节点、完整框架 PD、RDMA 等后续根据实际情况扩展。
+
+请直接从 M7 开始。以 qwen38-vllm 当前工作区为主，通过 ssh moss-qwen 连接双 2080 Ti 服务器，核对两端实际网络地址及可用资源、构建依赖、Git 版本、当前部署和现有文档；选择独立测试端口与目录，建立可复现的两机直接连接集群并完成真实有效负载验证。优先复用已有 CMake、ClusterClient、Python Binding 和 Benchmark，记录实际基线结果与观察到的瓶颈，然后依照指南推进。每项优化必须有明确的真实问题和可验证的实验，结合测试结果调整实现顺序，在重大架构/语义选择、环境限制或性能结果需要改变方向时及时与我沟通。

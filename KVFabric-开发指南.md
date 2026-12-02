@@ -359,7 +359,7 @@ KVFabric/
 将本文件附给新的开发会话，并发送下面的 Prompt。
 
 ~~~text
-请在 SSH 主机 qwen38-vllm 的 Ubuntu/Linux 环境中启动 KVFabric（轻量级分布式 KV Cache 存储与传输系统）项目。先完整阅读随消息附上的《KVFabric 开发指南》，将其作为本项目的长期开发约定。若当前会话运行在本机，使用已配置的 SSH 别名 qwen38-vllm 进入开发环境。
+请在本机的 Ubuntu/Linux 环境中启动 KVFabric（轻量级分布式 KV Cache 存储与传输系统）项目。先完整阅读随消息附上的《KVFabric 开发指南》，将其作为本项目的长期开发约定。
 
 我是计算机硕士，做过 CUDALM-Core（C++17/CUDA 原生推理引擎）、NibbleLinear（W4A16 CUDA 算子）和 llfcchat 学习项目，已有 C++、网络、CUDA、Paged KV、推理及性能分析基础。本项目同时面向 C++ 系统开发和 AI Infra 求职。目标是参考 Mooncake、nano-mooncake、InfiniStore、LMCache、SGLang 等的核心实现，建设类似 nano-vLLM 的独立、完整、可读、可维护的项目。
 
