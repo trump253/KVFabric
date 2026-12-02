@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <functional>
 #include <future>
+#include <limits>
 #include <mutex>
+#include <semaphore>
 #include <unordered_map>
 
 namespace kvcache {
@@ -39,14 +41,31 @@ bool destinations_overlap(std::span<const std::span<std::byte>> destinations) {
 }  // namespace
 
 struct ClusterClient::Session {
-    explicit Session(const std::string& endpoint) : stub(directory_stub(endpoint)) {}
+    Session(const std::string& endpoint, std::size_t limit)
+        : stub(directory_stub(endpoint)), connections_per_node(limit) {
+        if (limit == 0 || limit > 16)
+            throw std::invalid_argument("connections_per_node must be in [1,16]");
+    }
 
     std::shared_ptr<TcpClient> connection(const ctl::Location& location) {
         const std::string endpoint = location.address() + ":" + std::to_string(location.port());
         std::lock_guard lock(mutex);
-        auto& client = clients[endpoint];
-        if (!client) client = std::make_shared<TcpClient>(location.address(), location.port());
-        return client;
+        // The pool owns one reference per socket. A transfer holds another
+        // until its frame and any single-item retries have completed.
+        auto& pool = clients[endpoint];
+        std::shared_ptr<TcpClient>* least_busy = nullptr;
+        long lowest = std::numeric_limits<long>::max();
+        for (auto& client : pool) {
+            const auto references = client.use_count();
+            if (references < lowest) {
+                least_busy = &client;
+                lowest = references;
+            }
+        }
+        if (pool.size() < connections_per_node && lowest != 1) {
+            return pool.emplace_back(std::make_shared<TcpClient>(location.address(), location.port()));
+        }
+        return *least_busy;
     }
 
     void transfer(wire::Op op, std::span<const Job> jobs, std::span<const PutPage> pages,
@@ -124,6 +143,13 @@ struct ClusterClient::Session {
                                 std::span<const std::span<std::byte>> dst = {}) {
         const bool put = op == wire::Op::put;
         const auto size = put ? pages.size() : keys.size();
+        // Apply backpressure on the caller before allocating directory windows
+        // or posting groups. Each admitted call posts at most one 64-item window.
+        admission.acquire();
+        struct Permit {
+            std::counting_semaphore<16>& slots;
+            ~Permit() { slots.release(); }
+        } permit{admission};
         const auto& writer = writer_id;
         std::vector<PageResult> results(size, {TransferStatus::miss, {}});
         for (std::size_t base = 0; base < size; base += wire::max_items) {
@@ -193,11 +219,14 @@ struct ClusterClient::Session {
     std::unique_ptr<boost::asio::thread_pool> workers;
     std::unique_ptr<ctl::Directory::Stub> stub;
     const std::string writer_id = unique_id();
+    const std::size_t connections_per_node;
+    std::counting_semaphore<16> admission{16};
     std::mutex mutex;
-    std::unordered_map<std::string, std::shared_ptr<TcpClient>> clients;
+    std::unordered_map<std::string, std::vector<std::shared_ptr<TcpClient>>> clients;
 };
 
-ClusterClient::ClusterClient(std::string endpoint) : session_(std::make_unique<Session>(endpoint)) {}
+ClusterClient::ClusterClient(std::string endpoint, std::size_t connections_per_node)
+    : session_(std::make_unique<Session>(endpoint, connections_per_node)) {}
 ClusterClient::~ClusterClient() = default;
 
 std::vector<PageResult> ClusterClient::put(std::span<const PutPage> pages) {

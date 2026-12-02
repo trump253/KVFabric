@@ -7,7 +7,9 @@ namespace kvcache {
 // Directory metadata goes to the Master. Page bytes use persistent node TCP connections.
 class ClusterClient {
 public:
-    explicit ClusterClient(std::string master_endpoint);
+    // Concurrent callers share up to connections_per_node persistent sockets
+    // per endpoint. A single socket retains the original serialized behavior.
+    explicit ClusterClient(std::string master_endpoint, std::size_t connections_per_node = 1);
     ~ClusterClient();
     [[nodiscard]] std::vector<PageResult> put(std::span<const PutPage> pages);
     [[nodiscard]] std::vector<PageResult> get(std::span<const std::string> keys);

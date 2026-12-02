@@ -82,7 +82,7 @@ std::vector<bool> exists_many(ClusterClient& client, const std::vector<std::stri
 
 PYBIND11_MODULE(kvfabric_native, m) {
     py::class_<ClusterClient>(m, "ClusterClient")
-        .def(py::init<std::string>(), py::arg("master_endpoint"))
+        .def(py::init<std::string, std::size_t>(), py::arg("master_endpoint"), py::arg("connections_per_node") = 1)
         .def("put_many", &put_many, py::arg("keys"), py::arg("pages"))
         .def("get_into", &get_into, py::arg("keys"), py::arg("buffers"))
         .def("exists_many", &exists_many, py::arg("keys"));

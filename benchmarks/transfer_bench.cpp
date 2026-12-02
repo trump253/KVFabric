@@ -154,8 +154,8 @@ void measure(ClientFor client_for, size_t bytes, size_t batch, size_t iterations
 }
 
 void endpoint_benchmark(int argc, char** argv) {
-    if (argc != 8) throw std::invalid_argument(
-        "usage: kvfabric_bench --master|--tcp IP:PORT PAGE_BYTES BATCH ITERATIONS_PER_CLIENT CLIENTS WRITE_PERCENT");
+    if (argc != 8 && !(argc == 9 && std::string_view(argv[1]) == "--master")) throw std::invalid_argument(
+        "usage: kvfabric_bench --master|--tcp IP:PORT PAGE_BYTES BATCH ITERATIONS_PER_CLIENT CLIENTS WRITE_PERCENT [CONNECTIONS_PER_NODE]");
     const std::string endpoint = argv[2];
     const auto bytes = number(argv[3], 1, 16*1024*1024-1024);
     const auto batch = number(argv[4], 1, 64);
@@ -163,7 +163,7 @@ void endpoint_benchmark(int argc, char** argv) {
     const auto clients = number(argv[6], 1, 64);
     const auto write_pct = number(argv[7], 0, 100);
     if (std::string_view(argv[1]) == "--master") {
-        ClusterClient client(endpoint);
+        ClusterClient client(endpoint, argc == 9 ? number(argv[8], 1, 16) : 1);
         measure([&](size_t) -> ClusterClient& { return client; }, bytes,batch,iterations,clients,write_pct);
     } else {
         const auto colon = endpoint.rfind(':');
