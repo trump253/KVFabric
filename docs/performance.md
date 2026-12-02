@@ -75,3 +75,40 @@ taskset -c 2 build/kvfabric_server 127.0.0.1 7400 786432 150
 # 另一个终端
 taskset -c 4 build/kvfabric_bench 7400 786432 8 600 0
 ```
+
+## 单节点集群的进程峰值 RSS
+
+2026-12-02 在 qwen38-vllm 上用 Release 构建跑了三轮，同机回环，每轮重启全部进程。Storage 配置 256 个 1 MiB 热槽、4 个分片、4 个 Reactor 线程。4 个调用者共享一个连接池，上限 4 条连接。每个调用者预填并校验 4 页，再做 100 批混合读写，每批 4 页。每轮计时内完成 320 批 GET、80 批新 key PUT，结束时 4 个调用者均逐字节回读通过。[读写与校验入口](../benchmarks/transfer_bench.cpp)
+
+| 进程 | 第一轮 KiB | 第二轮 KiB | 第三轮 KiB | 中位数 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Master | 14916 | 14908 | 15080 | 14.6 |
+| Storage | 317772 | 313928 | 309332 | 306.6 |
+| C++ 客户端 | 64204 | 64192 | 64440 | 62.7 |
+
+Storage 的 256 MiB 配额只计页载荷。进程 RSS 还包括请求缓冲、索引、线程栈的驻留部分与共享库。服务进程在校验结束后读取 Linux `VmHWM`，客户端退出时通过 `wait4` 读取 `ru_maxrss`。三个进程可在不同时间到达各自峰值，表中各行单独报告。
+
+在仓库根目录构建 `kvfabric_master`、`kvfabric_server` 和 `kvfabric_bench` 后，以下命令复现一轮。端口 0 由系统分配。
+
+```bash
+PYTHONPATH=tests python3 - <<'PY'
+import os
+from contextlib import ExitStack
+from pathlib import Path
+from run_transport_test import listening
+
+with ExitStack() as services:
+    master, port = services.enter_context(listening(['build/kvfabric_master', '127.0.0.1:0']))
+    endpoint = f'127.0.0.1:{port}'
+    storage, _ = services.enter_context(listening([
+        'build/kvfabric_server', '127.0.0.1', '0', '1048576', '256', '--master', endpoint,
+        '--node', 'rss', '--io-threads', '4', '--shards', '4']))
+    args = ['build/kvfabric_bench', '--master', endpoint, '1048576', '4', '100', '4', '20', '4']
+    _, status, usage = os.wait4(os.posix_spawn(args[0], args, os.environ), 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    print('client KiB', usage.ru_maxrss)
+    for proc in (master, storage):
+        lines = Path(f'/proc/{proc.pid}/status').read_text().splitlines()
+        print(proc.args[0], next(line for line in lines if line.startswith('VmHWM:')))
+PY
+```

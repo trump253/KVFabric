@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -63,9 +64,19 @@ struct WorkingSet {
     }
 
     template<class Client>
-    void put(Client& client, size_t generation) {
+    void put(Client& client, size_t generation, size_t shards = 1, size_t active_shards = 1,
+             size_t first_page = 0) {
         for (size_t i = 0; i < keys.size(); ++i) {
             keys[i] = prefix + std::to_string(generation) + "/" + std::to_string(i);
+            if (shards > 1) {
+                // Select the direct-TCP server's shard while filling the read-only working set.
+                const auto base = keys[i] + "/";
+                const auto target_shard = (first_page + i) % active_shards;
+                size_t suffix = 10000;
+                do {
+                    keys[i] = base + std::to_string(suffix++);
+                } while (std::hash<std::string>{}(keys[i]) % shards != target_shard);
+            }
             writes[i].key = keys[i];
             // Distinguish stale generations without filling the whole page in the timed loop.
             source[i * writes[i].data.size()] = std::byte(generation % 251);
@@ -94,13 +105,13 @@ double percentile(const std::vector<double>& sorted, double q) {
 
 template<class ClientFor>
 void measure(ClientFor client_for, size_t bytes, size_t batch, size_t iterations,
-             size_t clients, size_t write_percent) {
+             size_t clients, size_t write_percent, size_t shards = 1, size_t active_shards = 1) {
     const auto run = std::to_string(Clock::now().time_since_epoch().count());
     std::vector<WorkingSet> sets;
     sets.reserve(clients);
     for (size_t i = 0; i < clients; ++i) {
         auto& set = sets.emplace_back(i, bytes, batch, run);
-        set.put(client_for(i), 0);
+        set.put(client_for(i), 0, shards, active_shards, i * batch);
         set.verify(client_for(i));
     }
     // Declared after the futures so destruction wakes waiting threads if launching fails.
@@ -155,18 +166,23 @@ void measure(ClientFor client_for, size_t bytes, size_t batch, size_t iterations
 }
 
 void endpoint_benchmark(int argc, char** argv) {
-    if (argc != 8 && !(argc == 9 && std::string_view(argv[1]) == "--master")) throw std::invalid_argument(
-        "usage: kvfabric_bench --master|--tcp IP:PORT PAGE_BYTES BATCH ITERATIONS_PER_CLIENT CLIENTS WRITE_PERCENT [CONNECTIONS_PER_NODE]");
+    const bool cluster = std::string_view(argv[1]) == "--master";
+    if (argc != 8 && argc != (cluster ? 9 : 10)) throw std::invalid_argument(
+        "usage: kvfabric_bench --master|--tcp IP:PORT PAGE_BYTES BATCH ITERATIONS_PER_CLIENT CLIENTS WRITE_PERCENT "
+        "[CONNECTIONS_PER_NODE (master) | SERVER_SHARDS ACTIVE_SHARDS (read-only TCP)]");
     const std::string endpoint = argv[2];
     const auto bytes = number(argv[3], 1, 16*1024*1024-1024);
     const auto batch = number(argv[4], 1, 64);
     const auto iterations = number(argv[5], 1, 10000000);
     const auto clients = number(argv[6], 1, 64);
     const auto write_pct = number(argv[7], 0, 100);
-    if (std::string_view(argv[1]) == "--master") {
+    if (cluster) {
         ClusterClient client(endpoint, argc == 9 ? number(argv[8], 1, 16) : 1);
         measure([&](size_t) -> ClusterClient& { return client; }, bytes,batch,iterations,clients,write_pct);
     } else {
+        const auto shards = argc == 10 ? number(argv[8], 1, 64) : 1;
+        const auto active_shards = argc == 10 ? number(argv[9], 1, shards) : 1;
+        if (argc == 10 && write_pct) throw std::invalid_argument("shard selection requires a pure GET workload");
         const auto colon = endpoint.rfind(':');
         if (colon == std::string::npos) throw std::invalid_argument("expected IP:PORT");
         if ((bytes+128)*batch > 16*1024*1024) throw std::invalid_argument("TCP batch exceeds frame limit");
@@ -174,7 +190,8 @@ void endpoint_benchmark(int argc, char** argv) {
         std::vector<std::unique_ptr<TcpClient>> connections;
         for (size_t i = 0; i < clients; ++i)
             connections.emplace_back(std::make_unique<TcpClient>(endpoint.substr(0,colon),port));
-        measure([&](size_t i) -> TcpClient& { return *connections[i]; }, bytes,batch,iterations,clients,write_pct);
+        measure([&](size_t i) -> TcpClient& { return *connections[i]; }, bytes, batch, iterations,
+                clients, write_pct, shards, active_shards);
     }
 }
 }  // namespace
