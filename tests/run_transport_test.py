@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 import os
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,29 @@ def listening(command, env=None):
         proc.stdout.close()
 
 
+def parallel_put(test, endpoint):
+    with ExitStack() as peers:
+        listeners = [peers.enter_context(socket.create_server(("127.0.0.1", 0))) for _ in range(2)]
+        ports = [str(listener.getsockname()[1]) for listener in listeners]
+        proc = subprocess.Popen([test, endpoint, "parallel", *ports])
+        try:
+            for listener in listeners:
+                # Both peers must receive PUT bytes before either may return or
+                # disconnect. A sequential client stalls waiting on its first peer.
+                listener.settimeout(3)
+                conn = peers.enter_context(listener.accept()[0])
+                conn.settimeout(3)
+                if not conn.recv(1):
+                    raise RuntimeError("Node disconnected before sending its PUT")
+            peers.close()
+            if proc.wait(timeout=5):
+                raise RuntimeError("Cross-node PUT failed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def cluster(master, server, test, hot=False):
     with ExitStack() as stack:
         _, port = stack.enter_context(listening([master, "127.0.0.1:0", "1000", str(3 if hot else 0)]))
@@ -64,6 +88,8 @@ def cluster(master, server, test, hot=False):
         args = [test, endpoint, str(nodes[0].pid)]
         if hot:
             args.append(str(nodes[1].pid))
+        else:
+            parallel_put(test, endpoint)
         subprocess.run(args, check=True, timeout=25)
 
         if hot:

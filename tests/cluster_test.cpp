@@ -77,6 +77,16 @@ void run(const std::string& endpoint, int first_pid) {
         if (locations.rows(i).locations(0).node() == "a") ++first_count;
     }
     check(first_count > 0 && first_count < n/2, "capacity-aware placement did not use both nodes proportionally");
+    std::size_t other = 1;
+    while (locations.rows(other).locations(0).node() == locations.rows(0).locations(0).node()) ++other;
+    std::array<std::byte, 384> shared;
+    shared.fill(std::byte{0xff});
+    const std::array alias_keys{batch_keys.front(), batch_keys[other]};
+    const std::array<std::span<std::byte>, 2> targets{std::span(shared).first(256), std::span(shared).last(256)};
+    check(client.get_into(alias_keys, targets) == std::vector(2, TransferStatus::ok),
+          "overlapping cross-node destinations failed");
+    check(std::ranges::equal(std::span(shared).first(128), std::span(values.front()).first(128)) &&
+          std::ranges::equal(targets[1], values[other]), "overlapping writes did not follow input order");
     check(kill(first_pid, SIGTERM) == 0, "cannot stop node a");
     std::this_thread::sleep_for(std::chrono::milliseconds(1250));
     auto after = client.get(batch_keys);
@@ -90,6 +100,34 @@ void run(const std::string& endpoint, int first_pid) {
     std::cout << "cluster: slots 32:64, capacity placement " << first_count << ":" << n-first_count
               << ", checked " << n << " pages before/after offline; reservation/commit/expiry passed\n";
 }
+
+void parallel_put(const std::string& endpoint, std::array<int, 2> ports) {
+    auto directory = directory_stub(endpoint);
+    for (std::size_t i = 0; i < ports.size(); ++i) {
+        ctl::Node node;
+        node.set_id("gated-" + std::to_string(i));
+        node.set_incarnation(unique_id());
+        node.set_address("127.0.0.1");
+        node.set_port(ports[i]);
+        node.set_page_size(64 + i);
+        node.set_slots(1);
+        ctl::Ack ack;
+        call_rpc(*directory, &ctl::Directory::Stub::Heartbeat, node, ack);
+        check(ack.ok(), "cannot register gated node");
+    }
+    // Sizes 64 and 65 select the two gated sockets. The real node accepts 256.
+    std::array<std::byte, 256> page{};
+    const std::array writes{PutPage{"left", std::span(page).first(64)}, PutPage{"healthy", page},
+                            PutPage{"right", std::span(page).first(65)}};
+    ClusterClient client(endpoint);
+    const auto rows = client.put(writes);
+    const std::array expected{TransferStatus::no_capacity, TransferStatus::ok, TransferStatus::no_capacity};
+    check(std::ranges::equal(rows, expected, {}, &PageResult::status), "cross-node errors lost item order");
+    auto read = client.get(std::array{std::string("healthy")});
+    check(read[0].status == TransferStatus::ok && std::ranges::equal(read[0].data, page),
+          "healthy node failed to publish its page");
+}
+
 void cold(const std::string& endpoint) {
     ClusterClient client(endpoint);
     auto directory = directory_stub(endpoint);
@@ -166,6 +204,8 @@ void replicas(const std::string& endpoint, int pid_a, int pid_b) {
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[2]) == "cold") cold(argv[1]);
+        else if (argc == 5 && std::string_view(argv[2]) == "parallel")
+            parallel_put(argv[1], {std::stoi(argv[3]), std::stoi(argv[4])});
         else if (argc == 3) run(argv[1], std::stoi(argv[2]));
         else if (argc == 4) replicas(argv[1], std::stoi(argv[2]), std::stoi(argv[3]));
         else return 2;

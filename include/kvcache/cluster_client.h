@@ -12,7 +12,8 @@ public:
     [[nodiscard]] std::vector<PageResult> put(std::span<const PutPage> pages);
     [[nodiscard]] std::vector<PageResult> get(std::span<const std::string> keys);
     // Each writable destination must match its page exactly. Misses and size
-    // mismatches leave it untouched. Buffers are borrowed until return.
+    // mismatches leave it untouched. Overlapping outputs are filled in input
+    // order. Buffers are borrowed until all node transfers complete.
     [[nodiscard]] std::vector<TransferStatus> get_into(std::span<const std::string> keys,
         std::span<const std::span<std::byte>> destinations);
     [[nodiscard]] std::vector<PageResult> exists(std::span<const std::string> keys);
