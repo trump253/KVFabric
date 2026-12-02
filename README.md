@@ -43,7 +43,11 @@ PYTHON
 | M6 | 追踪一个 Python Host Buffer 的所有权，再重做五轮前后对照。[开发导读](docs/M6.md) · [性能与优化记录](docs/performance.md) |
 | 扩展一 | 热读触发双副本、轮转选择、同次读取故障回退。[热点副本](docs/replication.md) |
 | 扩展二 | vLLM CPU offload 槽与多个独立 Engine 的远端命中。[vLLM 接入](docs/vLLM.md) |
-| 扩展三 | 两个独立的 Transformers P/D 进程移交 Qwen3.5 混合缓存，校验完整后 ACK。[实验与边界](docs/pd-handoff.md) |
+| 扩展三 | 两个独立的 Transformers P/D 进程移交 Qwen3.5 混合缓存，校验完整后 ACK。[初版交接](docs/pd-handoff.md) |
+| M7 | qwen38 与 moss 的直接私网部署，四种拓扑的 C++ 基线、节点失效及 SGLang 远端命中。[两机复现](docs/M7.md) |
+| M8 | 从每会话 strand、分片 LRU 和 SDK 连接池追到多核扩展、背压及尾延迟。[并发与实测](docs/M8.md) |
+| M9 | 按实际 KV/GDN 恢复成本选择读取或重算，对比原生、固定阈值和默认 L3。[成本调度](docs/M9.md) |
+| M10 | TCP/SHM 批传输、页锁定 Host Tensor、同机双卡及 3090 → 2080 Ti 的直接 P/D。[数据生命周期与实验](docs/M10.md) |
 
 **学习顺序。** 先运行 `ctest --test-dir build -R 'storage|transport' -V`，在 `test_slow_reader` 中找到谁持有最后一个块句柄，再运行 `ctest --test-dir build -R cluster -V`。沿 M3 的 `Locate → TCP PUT → COMMIT` 解释 Master 在哪个时刻允许另一个客户端读取。最后对照 M4 的模型输出和 M6 的数据路径，区分页传输耗时和首 token 延迟。
 
