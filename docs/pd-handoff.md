@@ -9,6 +9,8 @@ cmake --build build -j4
   --build build --model /opt/data/private/models/Qwen3.5-0.8B --prompt-tokens 64 --new-tokens 8
 ```
 
+直接 TCP、同机 SHM 和对应的端到端实测见 [M10](M10.md)。
+
 ## 交接协议
 
 P 在发送第一 token 后，收集全部 full-attention 层的 K/V、全部 linear-attention 层的卷积及递归状态，序列化为 safetensors，切为 1 MiB 页。每次请求使用新的 UUID，每页有独立序号。各页写完且全部获得成功状态，P 才发出 READY，保留 GPU 缓存直至应答。READY 包含 UUID、序列长度、首 token、模型文件标识、有效字节数和 SHA-256。两个 worker 使用同一主机单调时钟计时。

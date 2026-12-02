@@ -59,12 +59,10 @@ def pack(cache, shapes):
     return save(tensors)
 
 
-def restore(payload, config, shapes, device, model_dtype):
+def restore(tensors, config, shapes, device, model_dtype):
     import torch
-    from safetensors.torch import load
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DynamicCache
 
-    tensors = load(payload)
     require(tensors.keys() == shapes.keys(), "incomplete hybrid tensor set")
     for key, t in tensors.items():
         dtypes = (model_dtype, torch.float32) if key.startswith("recurrent_states.") else (model_dtype,)
@@ -72,7 +70,7 @@ def restore(payload, config, shapes, device, model_dtype):
     cache = Qwen3_5DynamicCache(config)
     for key, t in tensors.items():
         field, layer = key.split(".")
-        getattr(cache, field)[int(layer)] = t.to(device)
+        getattr(cache, field)[int(layer)] = t.to(device, non_blocking=t.is_pinned())
     return cache
 
 
@@ -104,11 +102,12 @@ def retrieve(client, manifest, rid):
 
 
 def model_identity(path):
-    # The two workers open the same immutable local snapshot. Detect replacement on this host.
-    digest = hashlib.sha256((path / "config.json").read_bytes())
-    for shard in sorted(path.glob("*.safetensors")):
-        stat = shard.stat()
-        digest.update(f"{shard.name}/{stat.st_dev}/{stat.st_ino}/{stat.st_size}/{stat.st_mtime_ns}".encode())
+    # The receiver may have a separate filesystem; hash the immutable snapshot once at startup.
+    digest = hashlib.sha256()
+    for part in [path / "config.json", *sorted(path.glob("*.safetensors"))]:
+        digest.update(part.name.encode())
+        with part.open("rb") as data:
+            digest.update(hashlib.file_digest(data, "sha256").digest())
     return digest.hexdigest()
 
 
@@ -117,7 +116,7 @@ def advance(model, ids, cache=None):
     return int(out.logits[0, -1].argmax().item()), out.past_key_values
 
 
-def continuation(model, first, cache, n, device):
+def continuation(model, first, cache, n, device, second_ready=None):
     import torch
 
     tokens, timestamps = [first], []
@@ -125,10 +124,12 @@ def continuation(model, first, cache, n, device):
         token, cache = advance(model, torch.tensor([[tokens[-1]]], device=device), cache)
         timestamps.append(perf_counter())
         tokens.append(token)
+        if second_ready is not None and len(tokens) == 2:
+            second_ready(token)
     return tokens, timestamps
 
 
-def prefill_request(conn, rid, ids, model, client, shapes, identity, args):
+def prefill_request(conn, rid, ids, model, client, shapes, identity, args, host):
     t0 = perf_counter()
     token, cache = advance(model, ids)
     baseline_first = perf_counter()
@@ -140,33 +141,63 @@ def prefill_request(conn, rid, ids, model, client, shapes, identity, args):
     token, cache = advance(model, ids)
     first_at = perf_counter()
     conn.send(("TOKEN", (token, first_at)))
-    payload = pack(cache, shapes)
-    copied = perf_counter()
-    manifest = publish(client, rid, payload)
-    manifest.update(model=identity, first=token, length=ids.size(1), tensors=len(shapes),
-                    pack_ms=1000*(copied-first_at), put_ms=1000*(perf_counter()-copied))
-    conn.send(("READY", manifest))
-    require(conn.poll(300), "timeout waiting for request acknowledgement")
-    reply, ack_rid = conn.recv()
-    require(reply in ("ACK", "NACK") and ack_rid == rid, "stale acknowledgement")
-    # The local cache and payload stay in this frame until the consumer responds.
+    with ExitStack() as owned:
+        if args.transport == "l3":
+            payload = pack(cache, shapes)
+            packed = perf_counter()
+            manifest = publish(client, rid, payload)
+        else:
+            from pd_buffers import shared_write
+            manifest = host.stage(cache)
+            packed = perf_counter()
+            if args.transport == "shm":
+                manifest["segment"] = shared_write(host, manifest, owned)
+        put_ms = 1000 * (perf_counter() - packed)
+        manifest.update(rid=rid, model=identity, first=token, length=ids.size(1), tensors=len(shapes),
+                        pack_ms=1000*(packed-first_at))
+        conn.send(("READY", manifest))
+        require(conn.poll(300), "timeout waiting for destination")
+        kind, reply = conn.recv()
+        if kind == "LISTEN":
+            from pd_buffers import tcp_write
+            peer_rid, address = reply
+            require(args.transport == "tcp" and peer_rid == rid, "stale data endpoint")
+            sending = perf_counter()
+            tcp_write(host, address, rid)
+            put_ms = 1000*(perf_counter()-sending)
+            require(conn.poll(300), "timeout waiting for transfer acknowledgement")
+            kind, reply = conn.recv()
+        require(kind in ("ACK", "NACK") and reply == rid, "stale acknowledgement")
+    # The cache and host buffers stay in this frame until the receiver ACKs or rejects.
+    if kind == "ACK":
+        conn.send(("RELEASED", put_ms))
 
 
-def decode_request(conn, rid, model, client, shapes, identity, device, args):
+def decode_request(conn, rid, model, client, shapes, identity, device, args, host):
     manifest = receive(conn, "READY")
-    require(manifest["model"] == identity and manifest["length"] == args.prompt_tokens,
-            "incompatible model or sequence length")
+    require(manifest["rid"] == rid and manifest["model"] == identity
+            and manifest["length"] == args.prompt_tokens, "incompatible request, model or sequence length")
     t0 = perf_counter()
-    payload = retrieve(client, manifest, rid)
-    fetched = perf_counter()
-    cache = restore(payload, model.config.text_config, shapes, device, model.dtype)
-    del payload
-    if device.startswith("cuda"):
-        import torch
-        torch.cuda.synchronize(device)
+    if args.transport == "l3":
+        from safetensors.torch import load
+        payload = retrieve(client, manifest, rid)
+        fetched = perf_counter()
+        tensors = load(payload)
+    else:
+        from pd_buffers import direct_read
+        tensors = direct_read(host, manifest, rid, conn, args)
+        fetched = perf_counter()
+    try:
+        cache = restore(tensors, model.config.text_config, shapes, device, model.dtype)
+    finally:
+        # Keep staging valid even if restoring a later layer fails after queued H2D copies.
+        if device.startswith("cuda"):
+            import torch
+            torch.cuda.current_stream(device).synchronize()
     restored = perf_counter()
     conn.send(("ACK", rid))
-    tokens, times = continuation(model, manifest["first"], cache, args.new_tokens, device)
+    notify = (lambda token: conn.send(("SECOND", (rid, token)))) if args.decode_ssh else None
+    tokens, times = continuation(model, manifest["first"], cache, args.new_tokens, device, notify)
     conn.send(("DONE", {"ids": tokens, "times": times, "get_ms": 1000*(fetched-t0),
                         "restore_ms": 1000*(restored-fetched)}))
 
@@ -182,12 +213,16 @@ def worker(role, args, endpoint, conn):
         if device.startswith("cuda"):
             torch.cuda.set_device(device)
         model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            args.model, dtype=torch.bfloat16, attn_implementation="eager",
+            args.model, dtype=getattr(torch, args.dtype), attn_implementation="eager",
             local_files_only=True).to(device).eval()
         identity = model_identity(args.model)
         shapes = schema(model.config.text_config, args.prompt_tokens)
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-        client = ClusterClient(endpoint)
+        client = ClusterClient(endpoint) if args.transport == "l3" else None
+        host = None
+        if args.transport != "l3":
+            from pd_buffers import HostState
+            host = HostState(shapes, model.dtype, device, args.pinned, MAX_PAGES * PAGE)
 
         def prompt_ids(text):
             seq = tokenizer.encode(text, add_special_tokens=False)
@@ -203,9 +238,9 @@ def worker(role, args, endpoint, conn):
                 rid, prompt = receive(conn, "BEGIN")
                 try:
                     if role == "P":
-                        prefill_request(conn, rid, prompt_ids(prompt), model, client, shapes, identity, args)
+                        prefill_request(conn, rid, prompt_ids(prompt), model, client, shapes, identity, args, host)
                     else:
-                        decode_request(conn, rid, model, client, shapes, identity, device, args)
+                        decode_request(conn, rid, model, client, shapes, identity, device, args, host)
                 except Exception:
                     conn.send(("NACK", {"rid": rid, "error": traceback.format_exc()}))
     except (EOFError, BrokenPipeError):
@@ -246,6 +281,7 @@ def exchange(args, peers, rid, prompt, inject_failure):
     start = perf_counter()
     prefill.send(("START", rid))
     first, first_at = receive(prefill, "TOKEN")
+    first_observed = perf_counter()
     manifest = receive(prefill, "READY")
     require(manifest["first"] == first and manifest["rid"] == rid, "stale producer")
     if inject_failure:
@@ -253,24 +289,39 @@ def exchange(args, peers, rid, prompt, inject_failure):
     decode.send(("READY", manifest))
     require(decode.poll(300), "timeout waiting for acknowledgement")
     kind, reply = decode.recv()
+    if kind == "LISTEN":
+        require(args.transport == "tcp" and reply[0] == rid, "unexpected TCP listener")
+        prefill.send((kind, reply))
+        require(decode.poll(300), "timeout waiting for TCP acknowledgement")
+        kind, reply = decode.recv()
     if kind == "NACK":
         require(reply["rid"] == rid, "stale rejection")
         prefill.send(("NACK", rid))
-        require(inject_failure and "missing handoff page" in reply["error"], reply["error"])
-        print(f"Verified NACK for missing page in {rid}; decoder never installed the cache", flush=True)
+        reason = "missing handoff page" if args.transport == "l3" else "incomplete transfer extent"
+        require(inject_failure and reason in reply["error"], reply["error"])
+        print(f"Verified NACK for incomplete state in {rid}; decoder never installed the cache", flush=True)
         return
     require(kind == "ACK" and reply == rid and not inject_failure, "invalid handoff acknowledgement")
     prefill.send(("ACK", rid))
+    observed_itl = None
+    if args.decode_ssh:
+        second_rid, second = receive(decode, "SECOND")
+        observed_itl = 1000 * (perf_counter() - first_observed)
+        require(second_rid == rid and second == baseline["ids"][1], "unexpected remote second token")
+    put_ms = receive(prefill, "RELEASED")
     result = receive(decode, "DONE")
     require(baseline["ids"] == result["ids"], "split and monolithic greedy IDs differ")
-    elapsed = intervals([first_at] + result.pop("times"))
-    print(json.dumps({"model": args.model.name, "devices": [args.prefill_device,args.decode_device],
+    times = result.pop("times")
+    # The SSH decoder has its own monotonic clock. Its later decode intervals are comparable.
+    elapsed = ([None] if args.decode_ssh else intervals([first_at, times[0]])) + intervals(times)
+    print(json.dumps({"model": args.model.name, "transport": args.transport, "pinned": args.pinned, "devices": [args.prefill_device,args.decode_device],
                       "request": rid, "prompt": prompt, "prompt_tokens": args.prompt_tokens,
                       "new_tokens": args.new_tokens, "state_bytes": manifest["size"],
                       "pages": math.ceil(manifest["size"]/PAGE), "tensors": manifest["tensors"],
                       "baseline": baseline, "ids": result["ids"],
                       "split_ttft_ms": 1000*(first_at-start), "split_itl_ms": elapsed,
-                      **{k:manifest[k] for k in ("pack_ms","put_ms")},
+                      "remote_observed_first_itl_ms": observed_itl,
+                      "pack_ms": manifest["pack_ms"], "put_ms": put_ms,
                       **{k:result[k] for k in ("get_ms","restore_ms")}}, indent=2), flush=True)
 
 
@@ -279,7 +330,7 @@ def run(args):
     ctx = multiprocessing.get_context("spawn")
     with ExitStack() as stack:
         endpoint = args.master
-        if not endpoint:
+        if args.transport == "l3" and not endpoint:
             endpoint = stack.enter_context(server([args.build / "kvfabric_master", "127.0.0.1:0"]))
             for node in ("pd-a", "pd-b"):
                 stack.enter_context(server([args.build / "kvfabric_server", "127.0.0.1", "0", str(PAGE),
@@ -288,6 +339,10 @@ def run(args):
         rid = None
         try:
             for role in ("P", "D"):
+                if role == "D" and args.decode_ssh:
+                    from pd_remote import start
+                    peers.append(stack.enter_context(start(args, endpoint)))
+                    continue
                 control, remote = ctx.Pipe()
                 proc = ctx.Process(target=worker, args=(role, args, endpoint, remote))
                 proc.start()
@@ -324,6 +379,13 @@ if __name__ == "__main__":
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--build", type=Path, default=Path("build"))
     ap.add_argument("--master", help="existing Master endpoint; requires nodes with 1 MiB pages")
+    ap.add_argument("--transport", choices=["l3", "tcp", "shm"], default="l3")
+    ap.add_argument("--data-address", default="127.0.0.1", help="TCP receiver bind and advertised address")
+    ap.add_argument("--decode-ssh", help="SSH alias for a TCP decode worker")
+    ap.add_argument("--remote-project", type=Path, help="KVFabric checkout on the decode host")
+    ap.add_argument("--remote-model", type=Path, help="matching model snapshot on the decode host")
+    ap.add_argument("--dtype", choices=["bfloat16","float16"], default="bfloat16")
+    ap.add_argument("--pinned", action="store_true", help="reuse page-locked host staging for direct GPU transfers")
     ap.add_argument("--requests", type=int, default=1)
     ap.add_argument("--prompt", action="append", help="repeat to cycle through multiple prompt texts")
     ap.add_argument("--prefill-device", default="cuda:0")
@@ -333,6 +395,9 @@ if __name__ == "__main__":
     ap.add_argument("--check-incomplete", action="store_true", help="verify rejection when the last page is missing")
     args = ap.parse_args()
     require(1 <= args.prompt_tokens <= 2048 and 2 <= args.new_tokens <= 128, "token count outside supported range")
+    require(not args.decode_ssh or (args.transport == "tcp" and args.remote_project),
+            "remote decode requires TCP and --remote-project")
+    require(not args.pinned or args.transport != "l3", "--pinned applies to TCP/SHM")
     require(args.requests > 0, "request count must be positive")
     args.prompt = args.prompt or ["Explain how a distributed cache separates metadata from tensor bytes. ",
                                   "List the first ten prime numbers in increasing order. "]
