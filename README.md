@@ -74,7 +74,7 @@ rm -r "$sample_dir"
 
 ### VS Code Remote
 
-在远程窗口打开仓库根目录。若「配置」显示「未选择工具包」，点这一行选本机 GCC，保留 `Debug`。生成目标选 `all`。测试视图中的 `storage` 运行 M1 单元测试，`transport` 会启动并回收 M2 的服务端进程。测试视图中的 `cluster` 覆盖目录、多副本和冷层。启动目标选 `kvfabric_server` 可手动启动默认节点。IDE 的编译数据库在 `build-vscode/`，命令行 Release 构建使用 `build/`。[工作区配置](.vscode/settings.json)
+在远程窗口打开仓库根目录。Python 扩展默认使用项目的 `.venv`。若状态栏仍显示旧解释器，运行「Python: Select Interpreter」选择 `.venv/bin/python`。若 CMake 的「配置」显示「未选择工具包」，点这一行选本机 GCC，保留 `Debug`。生成目标选 `all`。测试视图中的 `storage` 运行 M1 单元测试，`transport` 会启动并回收 M2 的服务端进程。测试视图中的 `cluster` 覆盖目录、多副本和冷层。启动目标选 `kvfabric_server` 可手动启动默认节点。IDE 的编译数据库在 `build-vscode/`，命令行 Release 构建使用 `build/`。[工作区配置](.vscode/settings.json)
 
 ## M0 环境与依赖
 
@@ -103,7 +103,9 @@ protoc --version
 - Asio 连续跑 3 轮，每轮 4 个客户端各复用一条连接。累计 48 个完整帧逐字节一致，覆盖 1 字节到 1 MiB 及拆分发送。另有 3 次发送方声明 128 字节、仅发送 19 字节就关闭写端，接收端均识别出不完整帧。
 - gRPC 用 `protoc` 和 `grpc_cpp_plugin` 从 `.proto` 生成 C++ 桩，客户端与服务端分进程运行。3 轮中每轮 8 个线程共享 channel，各发 32 次，累计 768/768 次响应的 ID 与二进制字段匹配。50 ms 截止时间均触发 `DEADLINE_EXCEEDED`，服务退出后使用原 channel 均返回 `UNAVAILABLE`。
 
-M4 使用 Ubuntu pybind11-dev 2.11.1 和独立环境 `/root/.venvs/kvfabric-sglang`。双 3090 实测使用 SGLang 0.5.10、PyTorch 2.9.1+cu128。模型路径与启动参数见 [M4 导读](docs/M4.md)。M5 使用 Linux 的 `posix_fallocate`、`pread`、`pwrite`。
+SGLang 和 P/D 示例共用仓库根目录的 `.venv`，在项目终端运行 `source .venv/bin/activate` 即可使用。vLLM 示例使用本机已有的 `/usr/bin/python3`。权重统一放在 `/opt/data/private/models/`，双卡验证使用其中的 `Qwen3.5-0.8B` 和 `Qwen3.5-9B`，该目录还存有 `Qwen3.8-27B-GPTQ-8bit`。M4 使用 Ubuntu pybind11-dev 2.11.1、SGLang 0.5.10 和 PyTorch 2.9.1+cu128。[环境重建与启动参数](docs/M4.md)
+
+M5 使用 Linux 的 `posix_fallocate`、`pread`、`pwrite`。
 
 ### M0 复盘问题
 

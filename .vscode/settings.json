@@ -1,4 +1,8 @@
 {
+    "python.defaultInterpreterPath": "${workspaceFolder}/.venv",
+    "cmake.configureEnvironment": {
+        "VIRTUAL_ENV": "${workspaceFolder}/.venv"
+    },
     "cmake.configureSettings": {
         "KVFABRIC_BUILD_PYTHON": "ON",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"

@@ -5,8 +5,8 @@
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKVFABRIC_BUILD_PYTHON=ON
 cmake --build build -j4
-/root/.venvs/kvfabric-sglang/bin/python examples/pd_handoff.py \
-  --build build --model /root/models/Qwen3.5-0.8B --prompt-tokens 64 --new-tokens 8
+.venv/bin/python examples/pd_handoff.py \
+  --build build --model /opt/data/private/models/Qwen3.5-0.8B --prompt-tokens 64 --new-tokens 8
 ```
 
 ## 交接协议
@@ -21,8 +21,8 @@ build/kvfabric_master 127.0.0.1:50051
 build/kvfabric_server 127.0.0.1 0 1048576 12 --master 127.0.0.1:50051 --node pd-a
 build/kvfabric_server 127.0.0.1 0 1048576 12 --master 127.0.0.1:50051 --node pd-b
 
-CUDA_VISIBLE_DEVICES='' /root/.venvs/kvfabric-sglang/bin/python examples/pd_handoff.py \
-  --build build --model /root/models/Qwen3.5-0.8B --prefill-device cpu --decode-device cpu \
+CUDA_VISIBLE_DEVICES='' .venv/bin/python examples/pd_handoff.py \
+  --build build --model /opt/data/private/models/Qwen3.5-0.8B --prefill-device cpu --decode-device cpu \
   --master 127.0.0.1:50051 --prompt-tokens 16 --new-tokens 4 --requests 2
 ```
 
@@ -47,8 +47,8 @@ CPU 验证使用官方 Qwen3.5-0.8B 权重，16 个输入 token、4 个输出 to
 ### Qwen3.5-9B 双卡连续请求
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 /root/.venvs/kvfabric-sglang/bin/python examples/pd_handoff.py \
-  --build build --model /root/models/Qwen3.5-9B --prompt-tokens 64 --new-tokens 8 --requests 2
+CUDA_VISIBLE_DEVICES=0,1 .venv/bin/python examples/pd_handoff.py \
+  --build build --model /opt/data/private/models/Qwen3.5-9B --prompt-tokens 64 --new-tokens 8 --requests 2
 ```
 
 双 RTX 3090，BF16、eager attention、同机 TCP。两条请求使用同一对 worker 与默认专用集群，每条的 64 个张量共 54,007,480 B，占 52 页。每条 split 输出的 8 个 token ID 均与单进程贪心基线一致。[模型快照](https://huggingface.co/Qwen/Qwen3.5-9B/tree/c202236235762e1c871ad0ccb60c8ee5ba337b9a)

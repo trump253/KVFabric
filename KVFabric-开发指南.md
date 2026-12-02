@@ -237,6 +237,7 @@ sequenceDiagram
 - Windows 本机（RTX 5060 Ti 16GB）用于代码阅读、Git 同步及文档。laptop（RTX 4060 8GB、WSL2 Ubuntu 20.04）用于后续跨机器 Storage Server 及传输验证。
 - 前期用 qwen38-vllm 单机多个进程启动 Master 和两个存储节点；真实推理验证使用两张 3090 各运行独立相同模型的 SGLang Worker，固定 TP=1，选择合适大小的 Qwen 等模型。后续把存储节点放到其他设备测跨机器网络。
 - SGLang 使用独立 Python 虚拟环境或独立容器。核对驱动支持的 CUDA 与 SGLang/PyTorch/Kernel 版本，先完成小模型 Smoke。当前 SGLang 官方最新安装方案已要求 CUDA 13，0.5.19 CUDA 12 系列可作为兼容候选，实际以所选版本的文档和 Smoke 结果为准。已有 vLLM 模型部署环境应保持可用。[SGLang 官方安装说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/get-started/install.mdx)
+- 在 qwen38-vllm 上，模型权重统一存入 `/opt/data/private/models/<模型名>`。SGLang 与 P/D 示例共用项目根目录下的 `.venv`，VS Code 工作区使用同一解释器。新设备按 [M4 环境步骤](docs/M4.md) 在项目根目录重建。
 - CPU 核心模块在无 GPU 依赖下可构建和运行。SSD 功能测试可以先用本地文件，性能报告需核对文件系统和真实存储介质。单机 Loopback 数据与跨设备网络数据分别记录。
 - 每个里程碑进行小步 Git 提交，保留可复现代码与必要实验摘要。开始修改前检查 git status，按用户已有流程同步。已有 remote 时按约定推送；如 remote 尚未配置，先保存本地 Git 提交并根据用户仓库配置完成同步。构建目录、模型权重、虚拟环境、缓存文件、临时压测大数据等加入 .gitignore。
 
