@@ -36,7 +36,7 @@ optimized="$exp_dir/new-build/kvfabric_bench"
 git archive a5ae51b | tar x -C "$exp_dir"
 cmake -S "$exp_dir" -B "$exp_dir/b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build "$exp_dir/b" --target kvfabric_server kvfabric_transport
-g++ -std=c++20 -O3 -DNDEBUG -I"$exp_dir/include" benchmarks/transfer_bench.cpp \
+g++ -std=c++20 -O3 -DNDEBUG -I"$exp_dir/include" "$exp_dir/optimized/benchmarks/transfer_bench.cpp" \
     "$exp_dir/b/libkvfabric_transport.a" -pthread -o "$exp_dir/before"
 taskset -c 2 "$exp_dir/b/kvfabric_server" 127.0.0.1 17400 2097152 150 &
 node_pid=$!

@@ -82,4 +82,4 @@ if(KVFABRIC_BUILD_PYTHON)
 endif()
 
 add_executable(kvfabric_bench EXCLUDE_FROM_ALL benchmarks/transfer_bench.cpp)
-target_link_libraries(kvfabric_bench PRIVATE kvfabric_transport)
+target_link_libraries(kvfabric_bench PRIVATE kvfabric_cluster)
