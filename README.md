@@ -49,7 +49,7 @@ PYTHON
 
 ### Git 与多设备同步
 
-本机 `main` 的可携带快照放在私有 NFS 的 `/opt/data/private/kvfabric-snapshots/KVFabric.bundle`，包含 Git 历史。将 bundle 复制到另一台机器即可执行 `git clone -b main /path/to/KVFabric.bundle KVFabric`。后续配置团队远端后即可正常 push/pull。模型、Python 环境和编译产物按目标机本地环境准备。
+首次同步执行 `git clone https://github.com/trump253/KVFabric.git`。已有工作副本可在 `main` 上执行 `git pull --ff-only`。本机私有 NFS 的 `/opt/data/private/kvfabric-snapshots/KVFabric.bundle` 保存离线快照，可用 `git clone -b main /path/to/KVFabric.bundle KVFabric` 恢复。模型、Python 环境和编译产物在各台机器分别准备。
 
 ### 独立存储节点
 
