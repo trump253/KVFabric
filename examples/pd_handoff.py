@@ -129,6 +129,10 @@ def continuation(model, first, cache, n, device, second_ready=None):
     return tokens, timestamps
 
 
+def chunked(args):
+    return args.transport == "tcp-persistent" or (args.transport == "pool" and args.pipeline)
+
+
 def prefill_request(conn, rid, ids, model, client, shapes, identity, args, host):
     t0 = perf_counter()
     token, cache = advance(model, ids)
@@ -146,6 +150,12 @@ def prefill_request(conn, rid, ids, model, client, shapes, identity, args, host)
             payload = pack(cache, shapes)
             packed = perf_counter()
             manifest = publish(client, rid, payload)
+        elif args.transport == "pool" and not args.pipeline:
+            manifest = host.stage(cache, rid)
+            packed = perf_counter()
+        elif chunked(args):
+            manifest, sources = host.describe(cache)
+            packed = perf_counter()
         else:
             from pd_buffers import shared_write
             manifest = host.stage(cache)
@@ -156,6 +166,18 @@ def prefill_request(conn, rid, ids, model, client, shapes, identity, args, host)
         manifest.update(rid=rid, model=identity, first=token, length=ids.size(1), tensors=len(shapes),
                         pack_ms=1000*(packed-first_at))
         conn.send(("READY", manifest))
+        send_error = None
+        if chunked(args):
+            sending = perf_counter()
+            try:
+                host.transfer(rid, sources, write=True)
+            except Exception as error:
+                if args.transport == "pool":
+                    host.channel.close()
+                else:
+                    host.disconnect()
+                send_error = error
+            put_ms = 1000 * (perf_counter() - sending)
         require(conn.poll(300), "timeout waiting for destination")
         kind, reply = conn.recv()
         if kind == "LISTEN":
@@ -168,13 +190,21 @@ def prefill_request(conn, rid, ids, model, client, shapes, identity, args, host)
             require(conn.poll(300), "timeout waiting for transfer acknowledgement")
             kind, reply = conn.recv()
         require(kind in ("ACK", "NACK") and reply == rid, "stale acknowledgement")
+        if args.transport == "pool":
+            host.finish(kind == "ACK")
+        elif args.transport == "tcp-persistent" and kind == "NACK":
+            host.disconnect()
+        if kind == "ACK" and send_error is not None:
+            raise send_error
     # The cache and host buffers stay in this frame until the receiver ACKs or rejects.
     if kind == "ACK":
-        conn.send(("RELEASED", put_ms))
+        conn.send(("RELEASED", (put_ms, host.stats if chunked(args) else {})))
 
 
 def decode_request(conn, rid, model, client, shapes, identity, device, args, host):
     manifest = receive(conn, "READY")
+    if args.transport == "tcp-persistent":
+        host.connect()
     require(manifest["rid"] == rid and manifest["model"] == identity
             and manifest["length"] == args.prompt_tokens, "incompatible request, model or sequence length")
     t0 = perf_counter()
@@ -183,6 +213,9 @@ def decode_request(conn, rid, model, client, shapes, identity, device, args, hos
         payload = retrieve(client, manifest, rid)
         fetched = perf_counter()
         tensors = load(payload)
+    elif args.transport in ("pool", "tcp-persistent"):
+        tensors = host.read(manifest, rid)
+        fetched = perf_counter()
     else:
         from pd_buffers import direct_read
         tensors = direct_read(host, manifest, rid, conn, args)
@@ -194,12 +227,16 @@ def decode_request(conn, rid, model, client, shapes, identity, device, args, hos
         if device.startswith("cuda"):
             import torch
             torch.cuda.current_stream(device).synchronize()
+    if args.transport == "pool":
+        host.finish()
     restored = perf_counter()
     conn.send(("ACK", rid))
     notify = (lambda token: conn.send(("SECOND", (rid, token)))) if args.decode_ssh else None
     tokens, times = continuation(model, manifest["first"], cache, args.new_tokens, device, notify)
     conn.send(("DONE", {"ids": tokens, "times": times, "get_ms": 1000*(fetched-t0),
-                        "restore_ms": 1000*(restored-fetched)}))
+                        "restore_ms": 1000*(restored-fetched),
+                        **({"pool_reader": host.mode} if args.transport == "pool" else {}),
+                        **({"reader_stats": host.stats} if chunked(args) else {})}))
 
 
 def worker(role, args, endpoint, conn):
@@ -207,6 +244,7 @@ def worker(role, args, endpoint, conn):
     from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
     from kvfabric_native import ClusterClient
 
+    host = None
     try:
         torch.set_num_threads(4)
         device = args.prefill_device if role == "P" else args.decode_device
@@ -219,8 +257,17 @@ def worker(role, args, endpoint, conn):
         shapes = schema(model.config.text_config, args.prompt_tokens)
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
         client = ClusterClient(endpoint) if args.transport == "l3" else None
-        host = None
-        if args.transport != "l3":
+        if args.transport == "pool":
+            from pd_shared import SharedState
+            state_type = SharedState
+            if args.pipeline:
+                from pd_shared import ChunkedSharedState
+                state_type = ChunkedSharedState
+            host = state_type(role, shapes, model.dtype, device, args, MAX_PAGES * PAGE)
+        elif args.transport == "tcp-persistent":
+            from pd_pipeline import ChunkedTCP
+            host = ChunkedTCP(role, shapes, model.dtype, device, args, MAX_PAGES * PAGE)
+        elif args.transport != "l3":
             from pd_buffers import HostState
             host = HostState(shapes, model.dtype, device, args.pinned, MAX_PAGES * PAGE)
 
@@ -233,21 +280,37 @@ def worker(role, args, endpoint, conn):
             warm_id, warm_cache = advance(model, prompt_ids(args.prompt[0]))
             continuation(model, warm_id, warm_cache, 2, device)
             del warm_cache
-            conn.send(("LOADED", None))
+            conn.send(("LOADED", host.address if args.transport == "tcp-persistent" else None))
+            if args.transport == "tcp-persistent" and role == "P":
+                host.address = receive(conn, "ENDPOINT")
             for _ in range(args.requests):
-                rid, prompt = receive(conn, "BEGIN")
+                rid, prompt, *channel = receive(conn, "BEGIN")
+                if channel:
+                    host.channel = channel[0]
                 try:
                     if role == "P":
                         prefill_request(conn, rid, prompt_ids(prompt), model, client, shapes, identity, args, host)
                     else:
                         decode_request(conn, rid, model, client, shapes, identity, device, args, host)
                 except Exception:
+                    if args.transport == "tcp-persistent":
+                        host.disconnect()
+                    elif args.transport == "pool":
+                        if role == "D":
+                            host.finish()
+                        else:
+                            host.finish(False)
                     conn.send(("NACK", {"rid": rid, "error": traceback.format_exc()}))
+                finally:
+                    if channel:
+                        host.channel.close()
     except (EOFError, BrokenPipeError):
         pass
     except BaseException:
         conn.send(("NACK", traceback.format_exc()))
     finally:
+        if host is not None and args.transport in ("tcp-persistent", "pool"):
+            host.close()
         conn.close()
 
 
@@ -275,8 +338,15 @@ def server(command):
 
 def exchange(args, peers, rid, prompt, inject_failure):
     prefill, decode = peers
-    for conn in peers:
-        conn.send(("BEGIN", (rid, prompt)))
+    if args.transport == "pool" and args.pipeline:
+        # The per-request local pipe carries only descriptors and credits. EOF cancels this batch.
+        a, b = multiprocessing.Pipe()
+        with a, b:
+            prefill.send(("BEGIN", (rid, prompt, a)))
+            decode.send(("BEGIN", (rid, prompt, b)))
+    else:
+        for conn in peers:
+            conn.send(("BEGIN", (rid, prompt)))
     baseline = receive(prefill, "BASELINE")
     start = perf_counter()
     prefill.send(("START", rid))
@@ -284,7 +354,7 @@ def exchange(args, peers, rid, prompt, inject_failure):
     first_observed = perf_counter()
     manifest = receive(prefill, "READY")
     require(manifest["first"] == first and manifest["rid"] == rid, "stale producer")
-    if inject_failure:
+    if inject_failure and args.check_incomplete:
         manifest["size"] += PAGE
     decode.send(("READY", manifest))
     require(decode.poll(300), "timeout waiting for acknowledgement")
@@ -295,10 +365,15 @@ def exchange(args, peers, rid, prompt, inject_failure):
         require(decode.poll(300), "timeout waiting for TCP acknowledgement")
         kind, reply = decode.recv()
     if kind == "NACK":
-        require(reply["rid"] == rid, "stale rejection")
+        require(isinstance(reply, dict) and reply.get("rid") == rid, "stale rejection")
+        require(isinstance(reply.get("error"), str) and reply["error"], "invalid rejection reason")
         prefill.send(("NACK", rid))
+        if not inject_failure:
+            return reply["error"]
         reason = "missing handoff page" if args.transport == "l3" else "incomplete transfer extent"
-        require(inject_failure and reason in reply["error"], reply["error"])
+        if args.check_disconnect:
+            reason = "TCP transfer"
+        require(reason in reply["error"], reply["error"])
         print(f"Verified NACK for incomplete state in {rid}; decoder never installed the cache", flush=True)
         return
     require(kind == "ACK" and reply == rid and not inject_failure, "invalid handoff acknowledgement")
@@ -308,7 +383,7 @@ def exchange(args, peers, rid, prompt, inject_failure):
         second_rid, second = receive(decode, "SECOND")
         observed_itl = 1000 * (perf_counter() - first_observed)
         require(second_rid == rid and second == baseline["ids"][1], "unexpected remote second token")
-    put_ms = receive(prefill, "RELEASED")
+    put_ms, send_stats = receive(prefill, "RELEASED")
     result = receive(decode, "DONE")
     require(baseline["ids"] == result["ids"], "split and monolithic greedy IDs differ")
     times = result.pop("times")
@@ -322,6 +397,11 @@ def exchange(args, peers, rid, prompt, inject_failure):
                       "split_ttft_ms": 1000*(first_at-start), "split_itl_ms": elapsed,
                       "remote_observed_first_itl_ms": observed_itl,
                       "pack_ms": manifest["pack_ms"], "put_ms": put_ms,
+                      **({"pool_writer": manifest["pool_writer"], "pool_reader": result["pool_reader"]}
+                         if args.transport == "pool" else {}),
+                      **({f"{args.transport.split('-')[0]}_writer_stats": send_stats,
+                          f"{args.transport.split('-')[0]}_reader_stats": result["reader_stats"], "pipeline": args.pipeline}
+                         if chunked(args) else {}),
                       **{k:result[k] for k in ("get_ms","restore_ms")}}, indent=2), flush=True)
 
 
@@ -329,6 +409,10 @@ def run(args):
     # Only control metadata and generated IDs cross the pipes.
     ctx = multiprocessing.get_context("spawn")
     with ExitStack() as stack:
+        pool = None
+        if args.transport == "pool":
+            from pd_shared import create_pool
+            pool = stack.enter_context(create_pool(args))
         endpoint = args.master
         if args.transport == "l3" and not endpoint:
             endpoint = stack.enter_context(server([args.build / "kvfabric_master", "127.0.0.1:0"]))
@@ -349,11 +433,19 @@ def run(args):
                 remote.close()
                 peers.append(control)
                 jobs.append(proc)
-            for conn in peers:
-                receive(conn, "LOADED")
+            _, address = [receive(conn, "LOADED") for conn in peers]
+            if pool is not None:
+                pool.unlink()
+            if args.transport == "tcp-persistent":
+                peers[0].send(("ENDPOINT", address))
+            failures = 0
             for i in range(args.requests):
                 rid = uuid.uuid4().hex
-                exchange(args, peers, rid, args.prompt[i % len(args.prompt)], args.check_incomplete and i == 0)
+                error = exchange(args, peers, rid, args.prompt[i % len(args.prompt)],
+                                 (args.check_incomplete or args.check_disconnect) and i == 0)
+                if error:
+                    failures += 1
+                    print(f"Rejected request {rid}\n{error}", file=sys.stderr, flush=True)
         except BaseException:
             for conn in peers:
                 try:
@@ -372,6 +464,7 @@ def run(args):
                 if proc.is_alive():
                     proc.kill()
                     proc.join()
+        require(not failures, f"{failures}/{args.requests} requests rejected")
 
 
 if __name__ == "__main__":
@@ -379,13 +472,17 @@ if __name__ == "__main__":
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--build", type=Path, default=Path("build"))
     ap.add_argument("--master", help="existing Master endpoint; requires nodes with 1 MiB pages")
-    ap.add_argument("--transport", choices=["l3", "tcp", "shm"], default="l3")
+    ap.add_argument("--transport", choices=["l3", "tcp", "shm", "pool", "tcp-persistent"], default="l3")
     ap.add_argument("--data-address", default="127.0.0.1", help="TCP receiver bind and advertised address")
     ap.add_argument("--decode-ssh", help="SSH alias for a TCP decode worker")
     ap.add_argument("--remote-project", type=Path, help="KVFabric checkout on the decode host")
     ap.add_argument("--remote-model", type=Path, help="matching model snapshot on the decode host")
     ap.add_argument("--dtype", choices=["bfloat16","float16"], default="bfloat16")
     ap.add_argument("--pinned", action="store_true", help="reuse page-locked host staging for direct GPU transfers")
+    ap.add_argument("--pool-staging", action="store_true", help="use private pinned staging for the shared pool")
+    ap.add_argument("--chunk-kib", type=int, default=1024, help="TCP or pooled transfer chunk size in KiB")
+    ap.add_argument("--pipeline", action="store_true", help="overlap CUDA copies and transport with two pinned chunks")
+    ap.add_argument("--check-disconnect", action="store_true", help="close the data socket after the first chunk")
     ap.add_argument("--requests", type=int, default=1)
     ap.add_argument("--prompt", action="append", help="repeat to cycle through multiple prompt texts")
     ap.add_argument("--prefill-device", default="cuda:0")
@@ -395,9 +492,17 @@ if __name__ == "__main__":
     ap.add_argument("--check-incomplete", action="store_true", help="verify rejection when the last page is missing")
     args = ap.parse_args()
     require(1 <= args.prompt_tokens <= 2048 and 2 <= args.new_tokens <= 128, "token count outside supported range")
-    require(not args.decode_ssh or (args.transport == "tcp" and args.remote_project),
+    require(not args.decode_ssh or (args.transport in ("tcp", "tcp-persistent") and args.remote_project),
             "remote decode requires TCP and --remote-project")
     require(not args.pinned or args.transport != "l3", "--pinned applies to TCP/SHM")
+    require(4 <= args.chunk_kib <= 16384, "TCP chunk must be 4 KiB to 16 MiB")
+    require(not args.pipeline or (args.transport in ("tcp-persistent", "pool") and args.pinned and
+            all(d.startswith("cuda") for d in (args.prefill_device, args.decode_device))),
+            "pipeline requires pinned TCP or pool chunks on two CUDA workers")
+    require(not args.pool_staging or (args.transport == "pool" and args.pinned),
+            "pool staging requires --transport pool --pinned")
+    require(not args.check_disconnect or (args.transport == "tcp-persistent" and not args.check_incomplete),
+            "disconnect injection requires tcp-persistent and a single failure mode")
     require(args.requests > 0, "request count must be positive")
     args.prompt = args.prompt or ["Explain how a distributed cache separates metadata from tensor bytes. ",
                                   "List the first ten prime numbers in increasing order. "]
