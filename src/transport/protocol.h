@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace kvcache::wire {
@@ -28,6 +29,9 @@ using ItemPrefix = std::array<std::byte, 8>;
 HeaderBytes encode_header(Header header, bool response);
 Header decode_header(const HeaderBytes& bytes, bool response);
 ItemPrefix item_prefix(std::uint32_t first, std::uint32_t length);
+
+// Decodes the two network-order uint32 fields and validates the item type.
+std::pair<std::uint32_t, std::uint32_t> request_lengths(Op op, std::span<const std::byte> prefix);
 
 // Views borrow the frame body. Decoding validates the entire body before
 // returning any items to the cache or caller.

@@ -12,7 +12,7 @@ import tempfile
 def run(server_exe, test_exe, page_size, block_count, timeout_ms, *test_args):
     with subprocess.Popen(
         [server_exe, "127.0.0.1", "0", str(page_size), str(block_count), str(timeout_ms),
-         "--io-threads", "4", "--shards", str(min(2, block_count))],
+         "--io-threads", "4", "--shards", str(min(2, block_count)), "--put-spares", "1"],
         stdout=subprocess.PIPE,
         text=True,
     ) as server:
@@ -85,7 +85,7 @@ def cluster(master, server, test, hot=False):
         for node, slots in (("a", 32), ("b", 64)):
             proc, _ = stack.enter_context(listening(
                 [server, "127.0.0.1", "0", "256", str(slots), "--master", endpoint, "--node", node,
-                 "--io-threads", "2", "--workers", "4"]))
+                 "--io-threads", "2", "--workers", "4", "--put-spares", "2" if node == "a" else "0"]))
             nodes.append(proc)
         args = [test, endpoint, str(nodes[0].pid)]
         if hot:
@@ -99,7 +99,7 @@ def cluster(master, server, test, hot=False):
         # A distinct page size routes this scenario to the tiered node.
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, KVFABRIC_SSD_DIR=directory, KVFABRIC_SSD_SLOTS="2")
-            command = [server, "127.0.0.1", "0", "512", "1", "--master", endpoint, "--node", "tiered"]
+            command = [server, "127.0.0.1", "0", "512", "1", "--master", endpoint, "--node", "tiered", "--put-spares", "2"]
             with listening(command, env):
                 subprocess.run([test, endpoint, "cold"], check=True, timeout=15)
 

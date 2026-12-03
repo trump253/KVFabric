@@ -158,17 +158,23 @@ void test_interrupted_put(std::uint16_t port, std::uint32_t page_size, bool disc
     const std::string key = disconnect ? "interrupted" : "stalled";
     const auto key_size = static_cast<std::uint32_t>(key.size());
     auto prefix = wire::item_prefix(key_size, page_size);
-    auto size = static_cast<std::uint32_t>(prefix.size()) + key_size + page_size;
-    auto header = wire::encode_header({wire::Op::put, 1, 1, size}, false);
+    const auto first_key = key + "/first";
+    const auto first_prefix = wire::item_prefix(first_key.size(), page_size);
+    const auto item_size = static_cast<std::uint32_t>(prefix.size()) + key_size + page_size;
+    const auto size = static_cast<std::uint32_t>(item_size + first_prefix.size() + first_key.size() + page_size);
+    auto header = wire::encode_header({wire::Op::put, 2, 1, size}, false);
 
     asio::io_context io;
     tcp::socket socket(io);
     socket.connect({asio::ip::make_address(address), port});
     std::array<std::byte, 1> fragment{};
-    std::array parts{asio::const_buffer(header.data(), header.size()),
-                     asio::const_buffer(prefix.data(), prefix.size()),
+    std::array parts{asio::const_buffer(prefix.data(), prefix.size()),
                      asio::const_buffer(key.data(), key.size()),
                      asio::const_buffer(fragment.data(), fragment.size())};
+    std::vector<std::byte> first_page(page_size, std::byte{1});
+    asio::write(socket, std::array<asio::const_buffer, 4>{
+        asio::buffer(header), asio::buffer(first_prefix), asio::buffer(first_key), asio::buffer(first_page)});
+    // Interrupt the final item after the first complete page entered its private reservation.
     asio::write(socket, parts);
     if (disconnect) {
         socket.shutdown(tcp::socket::shutdown_send);
@@ -179,7 +185,7 @@ void test_interrupted_put(std::uint16_t port, std::uint32_t page_size, bool disc
     CHECK(closed == asio::error::eof || closed == asio::error::connection_reset);
 
     TcpClient client(address, port);
-    CHECK(statuses(client.get(std::array{key}), {miss}));
+    CHECK(statuses(client.get(std::array{first_key, key}), {miss, miss}));
     std::vector complete(page_size, std::byte{7});
     CHECK(statuses(client.put(std::array{PutPage{key, complete}}), {ok}));
 }

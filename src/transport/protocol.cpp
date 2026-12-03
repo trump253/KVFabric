@@ -104,6 +104,14 @@ ItemPrefix item_prefix(std::uint32_t first, std::uint32_t length) {
     return bytes;
 }
 
+std::pair<std::uint32_t, std::uint32_t> request_lengths(Op op, std::span<const std::byte> prefix) {
+    const auto key = take_u32(prefix);
+    const auto data = take_u32(prefix);
+    if (key == 0 || key > max_key || (op != Op::put && data != 0))
+        throw std::runtime_error("invalid request key or data length");
+    return {key, data};
+}
+
 std::vector<RequestItem> decode_request(Header h, std::span<const std::byte> body) {
     if (body.size() != h.body_size) {
         throw std::runtime_error("request length mismatch");
@@ -111,11 +119,7 @@ std::vector<RequestItem> decode_request(Header h, std::span<const std::byte> bod
     std::vector<RequestItem> items;
     items.reserve(h.count);
     for (std::size_t i = 0; i < h.count; ++i) {
-        const auto key_length = take_u32(body);
-        const auto data_length = take_u32(body);
-        if (key_length == 0 || key_length > max_key || (h.op != Op::put && data_length != 0)) {
-            throw std::runtime_error("invalid request key or data length");
-        }
+        const auto [key_length, data_length] = request_lengths(h.op, take(body, sizeof(ItemPrefix)));
         const auto key = take(body, key_length);
         items.push_back({{reinterpret_cast<const char*>(key.data()), key.size()},
                          take(body, data_length)});

@@ -118,6 +118,27 @@ void test_shard_capacity() {
     CHECK(std::ranges::equal(first.bytes(), bytes("aaaa")));
 }
 
+void test_reserved_put() {
+    CacheManager cache(4, 1, {}, 0, 1, true, 1);
+    auto pending = cache.reserve_put("new", 4);
+    CHECK(pending && !cache.reserve_put("extra", 4));
+    CHECK(cache.put("old", bytes("keep")) == PutResult::stored);
+    std::ranges::copy(bytes("part"), pending.bytes().begin());
+    CHECK(!cache.contains("new"));
+    auto pinned = cache.get("old");
+    CHECK(std::move(pending).publish() == PutResult::no_capacity);
+    CHECK(!pending && std::ranges::equal(pinned.bytes(), bytes("keep")));
+    pinned = {};
+    auto retry = cache.reserve_put("new", 4);
+    auto* received_at = retry.bytes().data();
+    std::ranges::copy(bytes("done"), retry.bytes().begin());
+    std::string evicted;
+    CHECK(std::move(retry).publish(&evicted) == PutResult::stored && evicted == "old");
+    auto read = cache.get("new");
+    CHECK(read.bytes().data() == received_at && std::ranges::equal(read.bytes(), bytes("done")));
+    CHECK(cache.profile().direct_bytes == 4 && cache.profile().copied_bytes == 4);
+}
+
 void test_concurrent_publication() {
     constexpr std::size_t writers = 4;
     using Page = std::array<std::byte, 4096>;
@@ -156,6 +177,7 @@ int main() {
     test_publication_and_lru();
     test_pinned_lifetime();
     test_shard_capacity();
+    test_reserved_put();
     test_concurrent_publication();
     std::cout << "Passed pool, publication/LRU, pinned lifetime and concurrent publication\n";
 }

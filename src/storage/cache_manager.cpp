@@ -32,8 +32,8 @@ struct CacheManager::Shard {
     using Entries = std::list<Entry>;
 
     Shard(std::size_t size, std::size_t count, const std::string& directory,
-          std::size_t cold_slots, bool profile)
-        : pool_(size, count), profile_(profile) {
+          std::size_t cold_slots, bool profile, std::size_t spares)
+        : pool_(size, count + spares), hot_capacity_(count), profile_(profile) {
         if (cold_slots) cold_ = std::make_unique<ColdStore>(directory, size, cold_slots);
     }
 
@@ -43,36 +43,41 @@ struct CacheManager::Shard {
         if (!guard) {
             auto start = std::chrono::steady_clock::now();
             guard.lock();
-            wait_ += std::chrono::steady_clock::now() - start;
+            metrics_.lock_wait += std::chrono::steady_clock::now() - start;
         }
         return guard;
     }
 
     Entries::iterator hot_victim();
     std::shared_ptr<std::byte[]> demote(Entries::iterator entry);
-    PutResult put(const std::string& key, std::span<const std::byte> page, std::string* evicted);
+    PutResult put(const std::string& key, std::span<const std::byte> page, std::string* evicted,
+                  std::shared_ptr<std::byte[]> received = {});
     ReadHandle get(const std::string& key, bool* no_buffer);
 
     BlockPool pool_;
+    const std::size_t hot_capacity_;
     std::unique_ptr<ColdStore> cold_;
     const bool profile_;
-    std::chrono::nanoseconds wait_{};
+    Profile metrics_;
     std::mutex mutex_;
     Entries hot_lru_, cold_lru_;
     std::unordered_map<std::string, Entries::iterator> index_;
 };
 
 CacheManager::CacheManager(std::size_t size, std::size_t count, const std::string& directory,
-                           std::size_t cold_slots, std::size_t shard_count, bool profile_locks) {
+                           std::size_t cold_slots, std::size_t shard_count, bool profile_locks,
+                           std::size_t put_spares_per_shard) {
     if (!size || !shard_count || shard_count > count)
         throw std::invalid_argument("each shard needs at least one positive-sized DRAM slot");
-    if (count > std::numeric_limits<std::size_t>::max() / size)
+    const auto max_blocks = std::numeric_limits<std::size_t>::max() / size;
+    if (count > max_blocks || put_spares_per_shard > (max_blocks - count) / shard_count)
         throw std::length_error("DRAM capacity overflows size_t");
     if (directory.empty() != (cold_slots == 0))
         throw std::invalid_argument("configure both cold directory and cold slot count");
     for (std::size_t i = 0; i < shard_count; ++i) {
         auto share = [=](std::size_t slots) { return slots / shard_count + (i < slots % shard_count); };
-        shards_.push_back(std::make_unique<Shard>(size, share(count), directory, share(cold_slots), profile_locks));
+        shards_.push_back(std::make_unique<Shard>(size, share(count), directory, share(cold_slots),
+                                                profile_locks, put_spares_per_shard));
     }
 }
 
@@ -88,6 +93,30 @@ PutResult CacheManager::put(const std::string& key, std::span<const std::byte> p
     return shard(key).put(key, page, evicted);
 }
 
+CacheManager::PendingPut CacheManager::reserve_put(const std::string& key, std::size_t bytes) {
+    PendingPut result;
+    auto& s = shard(key);
+    if (key.empty() || bytes != s.pool_.block_size()) return result;
+    auto guard = s.lock();
+    // Ordinary PUTs can still fill every vacant logical slot while the peer stalls.
+    result.block_ = s.pool_.try_acquire(s.hot_capacity_ - s.hot_lru_.size());
+    if (result.block_) {
+        result.key_ = key;
+        result.shard_ = &s;
+    }
+    return result;
+}
+
+std::span<std::byte> CacheManager::PendingPut::bytes() const noexcept {
+    return block_ ? std::span(block_.get(), shard_->pool_.block_size()) : std::span<std::byte>{};
+}
+
+PutResult CacheManager::PendingPut::publish(std::string* evicted) && {
+    if (!block_) throw std::logic_error("empty PUT reservation");
+    const auto page = bytes();
+    return shard_->put(key_, page, evicted, std::move(block_));
+}
+
 ReadHandle CacheManager::get(const std::string& key, bool* no_buffer) {
     return shard(key).get(key, no_buffer);
 }
@@ -98,11 +127,14 @@ bool CacheManager::contains(const std::string& key) {
     return s.index_.contains(key);
 }
 
-std::chrono::nanoseconds CacheManager::lock_wait() const {
-    std::chrono::nanoseconds total{};
+CacheManager::Profile CacheManager::profile() const {
+    Profile total;
     for (const auto& s : shards_) {
         std::lock_guard guard(s->mutex_);
-        total += s->wait_;
+        total.lock_wait += s->metrics_.lock_wait;
+        total.put_copy_time += s->metrics_.put_copy_time;
+        total.direct_bytes += s->metrics_.direct_bytes;
+        total.copied_bytes += s->metrics_.copied_bytes;
     }
     return total;
 }
@@ -122,16 +154,16 @@ std::shared_ptr<std::byte[]> CacheManager::Shard::demote(Entries::iterator entry
 }
 
 PutResult CacheManager::Shard::put(const std::string& key, std::span<const std::byte> page,
-                            std::string* evicted) {
+                            std::string* evicted, std::shared_ptr<std::byte[]> received) {
     if (evicted) evicted->clear();
     if (key.empty() || page.size() != pool_.block_size()) return PutResult::invalid_page;
     auto guard = lock();
     if (index_.contains(key)) return PutResult::already_present;
 
-    auto block = pool_.try_acquire();
+    std::shared_ptr<std::byte[]> block;
     auto victim = hot_lru_.end();
     std::string discarded;
-    if (!block) {
+    if (hot_lru_.size() == hot_capacity_) {
         victim = hot_victim();
         if (victim == hot_lru_.end()) return PutResult::no_capacity;
         if (cold_) {
@@ -140,6 +172,11 @@ PutResult CacheManager::Shard::put(const std::string& key, std::span<const std::
         } else {
             discarded = victim->key;
         }
+    }
+
+    if (!received && victim == hot_lru_.end()) {
+        block = pool_.try_acquire();
+        if (!block) throw std::logic_error("vacant cache slot unavailable");
     }
 
     // Finish all potentially throwing allocations before changing either LRU.
@@ -159,7 +196,17 @@ PutResult CacheManager::Shard::put(const std::string& key, std::span<const std::
         }
         if (!discarded.empty()) index_.erase(discarded);
     }
-    std::memcpy(block.get(), page.data(), page.size());
+    if (received) {
+        block = std::move(received);
+        if (profile_) metrics_.direct_bytes += page.size();
+    } else {
+        const auto start = profile_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        std::memcpy(block.get(), page.data(), page.size());
+        if (profile_) {
+            metrics_.put_copy_time += std::chrono::steady_clock::now() - start;
+            metrics_.copied_bytes += page.size();
+        }
+    }
     pending.front().block = std::move(block);
     hot_lru_.splice(hot_lru_.begin(), pending);
     if (evicted) *evicted = std::move(discarded);

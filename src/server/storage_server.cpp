@@ -47,11 +47,47 @@ struct ReplyPart {
     kvcache::ReadHandle page;
 };
 
+struct IncomingPut {
+    std::string key;
+    kvcache::CacheManager::PendingPut reserved;
+    std::vector<std::byte> staging;
+};
+
+// No index entry or victim is touched until every item has arrived and the
+// final framing check succeeded. Input views borrow this coroutine's caller.
+asio::awaitable<void> receive_put(TimedStream& stream, wire::Header header, kvcache::CacheManager& cache,
+                                  std::vector<IncomingPut>& owners, std::vector<wire::RequestItem>& items) {
+    owners.resize(header.count);
+    items.reserve(header.count);
+    std::size_t remaining = header.body_size;
+    for (auto& item : owners) {
+        wire::ItemPrefix prefix;
+        if (remaining < prefix.size()) throw std::runtime_error("short PUT prefix");
+        co_await asio::async_read(stream, asio::buffer(prefix), asio::use_awaitable);
+        remaining -= prefix.size();
+        const auto [key_length, size] = wire::request_lengths(header.op, prefix);
+        if (key_length > remaining || size > remaining - key_length)
+            throw std::runtime_error("incomplete PUT item");
+        remaining -= key_length + size;
+        item.key.resize(key_length);
+        co_await asio::async_read(stream, asio::buffer(item.key), asio::use_awaitable);
+        item.reserved = cache.reserve_put(item.key, size);
+        auto dest = item.reserved.bytes();
+        if (!item.reserved) {
+            item.staging.resize(size);
+            dest = item.staging;
+        }
+        co_await asio::async_read(stream, asio::buffer(dest.data(), dest.size()), asio::use_awaitable);
+        items.push_back({item.key, dest});
+    }
+    if (remaining) throw std::runtime_error("trailing PUT bytes");
+}
+
 // A single batch is processed in order. All wire fields have been validated
 // before the first write, and node publication follows the local data copy.
 std::vector<ReplyPart> process_batch(const std::vector<wire::RequestItem>& items, wire::Op op,
                                      kvcache::CacheManager& cache, kvcache::NodeControl* control,
-                                     std::size_t& reply_size) {
+                                     std::size_t& reply_size, std::span<IncomingPut> incoming) {
     using namespace kvcache;
     std::vector<std::unique_lock<std::mutex>> writer_locks;
     ctl::Decisions allowed;
@@ -79,7 +115,10 @@ std::vector<ReplyPart> process_batch(const std::vector<wire::RequestItem>& items
             if (status == TransferStatus::no_capacity) NodeControl::event(updates, ctl::DROP, key);
         } else if (op == wire::Op::put) {
             std::string victim;
-            status = put_status(cache.put(key, items[i].data, &victim));
+            const auto result = !incoming.empty() && incoming[i].reserved
+                                ? std::move(incoming[i].reserved).publish(&victim)
+                                : cache.put(key, items[i].data, &victim);
+            status = put_status(result);
             if (control) {
                 if (!victim.empty()) NodeControl::event(updates, ctl::DROP, victim);
                 if (status == TransferStatus::ok || status == TransferStatus::already_present) {
@@ -132,7 +171,7 @@ struct WorkQueue {
 
 asio::awaitable<void> serve(TimedStream& stream, kvcache::CacheManager& cache,
                             std::chrono::milliseconds timeout, kvcache::NodeControl* control,
-                            WorkQueue* workers) {
+                            WorkQueue* workers, bool direct_put) {
     stream.socket().set_option(tcp::no_delay(true));
     for (;;) {
         stream.expires_after(timeout);
@@ -142,18 +181,25 @@ asio::awaitable<void> serve(TimedStream& stream, kvcache::CacheManager& cache,
         std::vector<ReplyPart> parts;
         std::size_t reply_size = header.count * sizeof(wire::ItemPrefix);
         {
-            std::vector<std::byte> body(header.body_size);
-            co_await asio::async_read(stream, asio::buffer(body), asio::use_awaitable);
-            auto items = wire::decode_request(header, body);
+            std::vector<std::byte> body;
+            std::vector<IncomingPut> incoming;
+            std::vector<wire::RequestItem> items;
+            if (direct_put && header.op == wire::Op::put) {
+                co_await receive_put(stream, header, cache, incoming, items);
+            } else {
+                body.resize(header.body_size);
+                co_await asio::async_read(stream, asio::buffer(body), asio::use_awaitable);
+                items = wire::decode_request(header, body);
+            }
             if (workers) {
                 // The enclosing coroutine owns the input bytes until the worker returns.
                 workers->submitted();
                 parts = co_await asio::co_spawn(workers->pool, [&]() -> asio::awaitable<std::vector<ReplyPart>> {
                     workers->queued.fetch_sub(1, std::memory_order_relaxed);
-                    co_return process_batch(items, header.op, cache, control, reply_size);
+                    co_return process_batch(items, header.op, cache, control, reply_size, incoming);
                 }, asio::use_awaitable);
             } else {
-                parts = process_batch(items, header.op, cache, control, reply_size);
+                parts = process_batch(items, header.op, cache, control, reply_size, incoming);
             }
         }
 
@@ -179,7 +225,7 @@ using Sessions = std::set<std::shared_ptr<TimedStream>>;
 asio::awaitable<void> accept_clients(tcp::acceptor& acceptor, asio::io_context& io,
                                      bool multithreaded, Sessions& sessions, kvcache::CacheManager& cache,
                                      std::chrono::milliseconds timeout, kvcache::NodeControl* control,
-                                     WorkQueue* workers) {
+                                     WorkQueue* workers, bool direct_put) {
     for (;;) {
         asio::any_io_executor executor = io.get_executor();
         if (multithreaded) executor = asio::make_strand(io);
@@ -193,7 +239,7 @@ asio::awaitable<void> accept_clients(tcp::acceptor& acceptor, asio::io_context& 
         sessions.insert(stream);
         // Registry changes share the acceptor strand. A session's stream, timers
         // and I/O completions all use its own executor, including shutdown.
-        asio::co_spawn(executor, serve(*stream, cache, timeout, control, workers),
+        asio::co_spawn(executor, serve(*stream, cache, timeout, control, workers, direct_put),
             asio::bind_executor(acceptor.get_executor(), [&sessions, &acceptor, stream](std::exception_ptr error) {
                 sessions.erase(stream);
                 if (!error || !acceptor.is_open()) return;
@@ -224,7 +270,7 @@ int main(int argc, char** argv) {
     try {
         std::string master = std::getenv("KVFABRIC_MASTER") ? std::getenv("KVFABRIC_MASTER") : "";
         std::string node = std::getenv("KVFABRIC_NODE_ID") ? std::getenv("KVFABRIC_NODE_ID") : "";
-        std::size_t io_threads = 1, shards = 1;
+        std::size_t io_threads = 1, shards = 1, put_spares = 0;
         std::optional<std::size_t> worker_count;
         bool profile = false;
         int positional = 1;
@@ -237,6 +283,7 @@ int main(int argc, char** argv) {
             else if (option == "--io-threads") io_threads = number(argv[i + 1], 1, max_connections);
             else if (option == "--workers") worker_count = number(argv[i + 1], 0, max_connections);
             else if (option == "--shards") shards = number(argv[i + 1], 1, 64);
+            else if (option == "--put-spares") put_spares = number(argv[i + 1], 0, wire::max_items);
             else if (option == "--profile") profile = number(argv[i + 1], 0, 1);
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
@@ -254,7 +301,7 @@ int main(int argc, char** argv) {
         const char* cold_dir = std::getenv("KVFABRIC_SSD_DIR");
         const char* slots = std::getenv("KVFABRIC_SSD_SLOTS");
         const auto cold_slots = slots ? number(slots, 1, std::numeric_limits<std::size_t>::max() - count) : 0;
-        kvcache::CacheManager cache(block_size, count, cold_dir ? cold_dir : "", cold_slots, shards, profile);
+        kvcache::CacheManager cache(block_size, count, cold_dir ? cold_dir : "", cold_slots, shards, profile, put_spares);
         Sessions sessions;
         asio::io_context io(static_cast<int>(io_threads));
         tcp::acceptor acceptor(asio::make_strand(io), {address, static_cast<unsigned short>(port)});
@@ -279,7 +326,7 @@ int main(int argc, char** argv) {
         std::exception_ptr listen_error;
         asio::co_spawn(acceptor.get_executor(),
             accept_clients(acceptor, io, io_threads > 1, sessions, cache,
-                           std::chrono::milliseconds(timeout_ms), control.get(), workers.get()),
+                           std::chrono::milliseconds(timeout_ms), control.get(), workers.get(), put_spares != 0),
             asio::bind_executor(acceptor.get_executor(), [&](std::exception_ptr error) {
                 if (error) { listen_error = error; stop(); }
                 signals.cancel();
@@ -298,7 +345,10 @@ int main(int argc, char** argv) {
         reactors.clear();
         if (listen_error) std::rethrow_exception(listen_error);
         if (profile) {
-            std::cerr << "shard_lock_wait_ns=" << cache.lock_wait().count()
+            const auto metrics = cache.profile();
+            std::cerr << "shard_lock_wait_ns=" << metrics.lock_wait.count()
+                      << " put_copy_ns=" << metrics.put_copy_time.count()
+                      << " copied_bytes=" << metrics.copied_bytes << " direct_bytes=" << metrics.direct_bytes
                       << " worker_queue_peak=" << (workers ? workers->peak.load() : 0) << '\n';
         }
     } catch (const std::exception& e) {

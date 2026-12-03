@@ -61,9 +61,9 @@ std::size_t BlockPool::block_size() const noexcept {
     return state_->block_size;
 }
 
-std::shared_ptr<std::byte[]> BlockPool::try_acquire() {
+std::shared_ptr<std::byte[]> BlockPool::try_acquire(std::size_t keep_free) {
     std::lock_guard lock(state_->mutex);
-    if (state_->free_slots.empty()) {
+    if (state_->free_slots.size() <= keep_free) {
         return {};
     }
     const auto slot = state_->free_slots.back();
