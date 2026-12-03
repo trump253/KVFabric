@@ -15,7 +15,8 @@ target_compile_features(kvfabric_storage PUBLIC cxx_std_20)
 target_include_directories(kvfabric_storage PUBLIC include)
 target_link_libraries(kvfabric_storage PUBLIC Threads::Threads)
 
-add_library(kvfabric_transport STATIC src/transport/protocol.cpp src/transport/transfer_engine.cpp src/client/tcp_client.cpp)
+add_library(kvfabric_transport STATIC src/transport/protocol.cpp src/transport/transfer_engine.cpp
+    src/transport/shared_buffer_pool.cpp src/client/tcp_client.cpp)
 target_compile_features(kvfabric_transport PUBLIC cxx_std_20)
 target_include_directories(kvfabric_transport PUBLIC include PRIVATE src/transport)
 target_link_libraries(kvfabric_transport PUBLIC Boost::headers Threads::Threads)

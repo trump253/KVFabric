@@ -1,5 +1,6 @@
 #include "kvcache/tcp_client.h"
 #include "protocol.h"
+#include "shared_buffer_pool.h"
 #include "transfer_engine.h"
 
 #include <boost/asio/ip/tcp.hpp>

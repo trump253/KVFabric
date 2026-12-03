@@ -1,5 +1,6 @@
 #include "kvcache/cluster_client.h"
 #include "transfer_engine.h"
+#include "shared_buffer_pool.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -131,6 +132,21 @@ void transfer_buffers(const py::sequence& objects, bool write, int fd,
 }  // namespace
 
 PYBIND11_MODULE(kvfabric_native, m) {
+    py::class_<SharedBufferPool>(m, "SharedBufferPool", py::buffer_protocol())
+        .def_static("create", &SharedBufferPool::create, py::arg("slots"), py::arg("slot_bytes"))
+        .def_static("open", &SharedBufferPool::open, py::arg("name"), py::arg("slots"), py::arg("slot_bytes"), py::arg("producer") = false)
+        .def_property_readonly("name", &SharedBufferPool::name)
+        .def_property_readonly("stride", &SharedBufferPool::stride)
+        .def("acquire", &SharedBufferPool::acquire)
+        .def("publish", &SharedBufferPool::publish)
+        .def("begin_read", &SharedBufferPool::begin_read)
+        .def("release", &SharedBufferPool::release)
+        .def("cancel", &SharedBufferPool::cancel)
+        .def("unlink", &SharedBufferPool::unlink)
+        .def_buffer([](SharedBufferPool& pool) {
+            auto view = pool.data();
+            return py::buffer_info(view.data(), 1, "B", 1, {view.size()}, {1});
+        });
     m.def("transfer_buffers", &transfer_buffers, py::arg("buffers"), py::kw_only(),
           py::arg("write"), py::arg("socket_fd") = -1, py::arg("region") = py::none(),
           py::arg("timeout_ms") = 30000);
