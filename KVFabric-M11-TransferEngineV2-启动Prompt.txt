@@ -1,0 +1,13 @@
+请在本机的现有 KVFabric 仓库中开展 M11：高性能 KV Transfer Engine V2。先阅读随附的《KVFabric M11 Transfer Engine V2 开发指南》、仓库现有 AGENTS.md、原开发及扩展指南、README、M7/M8/M10 与 PD Handoff 实现。
+
+我已有 CUDALM-Core（C++/CUDA 推理引擎）、NibbleLinear（W4A16 CUDA 算子）、llfcchat 学习实践，以及 KVFabric M0～M10 的项目基础。我负责理解、消化、审查和把控方向，你负责参考源码阅读与提炼、开发、构建、调试、必要验证及性能优化。目标是类似 nano-vLLM 的完整、紧凑、可学习的 C++ 与 AI Infra 高性能传输工程。请控制不必要的架构、抽象、源码、脚本、测试和文档规模，优先复用现有模块，保持接口、文件、命名、资源所有权及并发边界清晰。
+
+M11 的设计已确定。首先复现已有 M10 的同机 TCP/SHM、Pinned Tensor 与 PD 实验基线，追踪实际数据复制、同步和控制往返。当前 SHM 每请求创建共享段，数据经两次额外 memmove；PD TCP 每请求建立连接，D2H、传输和 H2D 之间主要以整批等待为主。
+
+第一步实现有界、持久的 POSIX SHM SharedBufferPool，两个独立进程复用共享映射并直接使用共享 Buffer，管理 slot、请求身份、generation、读写状态及归还时序。实际探测 shared mapping 的 cudaHostRegister 支持，保留可用的 staging 路径，记录真实复制次数。第二步实现 PD 持久 TCP 数据连接和分块传输，复用已有 TCP/SHM Transfer Engine 及控制协议。第三步基于实测可用的 Pinned Buffer、Double Buffering、CUDA Copy Stream/Event，完成 chunk 级 D2H、TCP/SHM、H2D 流水线。Qwen3.5 的 Attention KV/GDN 需在合法完整验证与恢复后才发布并 ACK，明确 Buffer 使用及 GPU Event 生命周期。第四步基于 Profiling 深化 Storage PUT/GET 数据路径及 NUMA，重点研究预留槽直接接收并维持原有两阶段提交、失败和缓存生命周期语义。
+
+主开发环境是 qwen38-vllm，远端双 RTX 2080 Ti 服务器的完整 SSH 别名为 moss-qwen，使用 ssh moss-qwen 访问，用于真实跨机 TCP/PD 实验。此前双 3090 位于 NUMA 1，驱动报告 GPU P2P CNS，两端容器未发现 RDMA 设备，当前内核/资源有实际限制。请开发前复核资源、CUDA 能力、/dev/shm 及 Git 版本，复用现有模型和独立环境。
+
+优先读 Mooncake 的 Transfer Engine、TCP/SHM Transport、nano-mooncake，参考 DeepInfer 的共享内存恢复与逐层搬运思想、CUDA 官方 Host Memory/Stream/Event 文档、SGLang、LMCache、llfcchat 及我自己的 CUDALM-Core。先读实际代码和调用链，记录参考版本及许可。
+
+请直接开始 M11.0 与 M11.1。复现基线、确认实际环境、定位瓶颈，完成持久共享缓冲池第一版和必要的 CPU/GPU 验证，随后按指南持续推进。每个子阶段提供真实源码和数据路径导读、可复现命令、少量必要回归、前后性能及关键学习问题。以已有 M10 的 Host Benchmark 与真实 PD 为主要对照，区分同机、跨机、微基准与端到端性能，记录实际结果和硬件限制。用 Git 维护开发进度，进一步优化依据真实数据选择。
