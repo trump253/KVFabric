@@ -38,6 +38,44 @@ bool statuses(const std::vector<PageResult>& pages, std::initializer_list<Transf
     return std::ranges::equal(pages, expected, {}, &PageResult::status);
 }
 
+void test_shared_slots() {
+    const std::string rid(32, 'a');
+    auto owner = SharedBufferPool::create(2, 37);
+    auto producer = SharedBufferPool::open(owner->name(), 2, 37, true);
+    auto consumer = SharedBufferPool::open(owner->name(), 2, 37);
+    owner->unlink();
+
+    auto [slot, generation] = producer->acquire(rid, 37);
+    auto [other, pending] = producer->acquire(rid, 1);
+    CHECK(slot != other);
+    bool full = false;
+    try { producer->acquire(rid, 1); }
+    catch (const std::runtime_error&) { full = true; }
+    CHECK(full);
+    const size_t offset = slot * producer->stride() + 36;
+    producer->data()[offset] = std::byte{42};
+    producer->publish(slot, generation);
+    bool rejected = false;
+    try { consumer->begin_read(slot, generation, std::string(32, 'b'), 37); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    CHECK(rejected);
+    consumer->begin_read(slot, generation, rid, 37);
+    CHECK(consumer->data()[offset] == std::byte{42});
+    CHECK(!producer->cancel(slot, generation));
+    consumer->release(slot, generation);
+
+    const auto [again, newer] = producer->acquire(rid, 2);
+    CHECK(again == slot && newer > generation);
+    CHECK(!producer->cancel(slot, generation));
+    bool stale = false;
+    try { consumer->release(slot, generation); }
+    catch (const std::logic_error&) { stale = true; }
+    CHECK(stale);
+    CHECK(producer->cancel(other, pending));
+    producer->publish(again, newer);
+    CHECK(producer->cancel(again, newer));
+}
+
 void test_batches(std::uint16_t port, std::size_t page_size) {
     TcpClient client(address, port);
     std::vector first(page_size, std::byte{0});
@@ -197,6 +235,7 @@ int main(int argc, char** argv) {
         auto progress = asio::co_spawn(io, test_transfer_progress(), asio::bind_executor(io.get_executor(), asio::use_future));
         io.run();
         progress.get();
+        test_shared_slots();
         test_batches(port, page_size);
         test_competing_clients(port, page_size);
         test_interrupted_put(port, page_size, true);

@@ -13,6 +13,36 @@ def checked(condition, reason):
         raise ValueError(reason)
 
 
+def cache_tensors(cache, shapes, limit):
+    layout, tensors, offset = [], {}, 0
+    for key, shape in shapes.items():
+        field, layer = key.split(".")
+        source = getattr(cache, field)[int(layer)]
+        checked(tuple(source.shape) == shape, f"invalid producer shape for {key}")
+        length = source.numel() * source.element_size()
+        checked(0 < length <= limit - offset, "state exceeds transfer budget")
+        layout.append((key, str(source.dtype), shape, offset, length))
+        tensors[key] = source
+        offset += length
+    return layout, offset, tensors
+
+
+def validate_layout(manifest, shapes, model_dtype, limit):
+    layout = manifest["layout"]
+    checked(len(layout) == len(shapes), "incomplete tensor manifest")
+    offset, dtypes = 0, {}
+    for (key, shape), (name, dtype_name, dims, start, length) in zip(shapes.items(), layout):
+        allowed = (model_dtype, torch.float32) if key.startswith("recurrent_states.") else (model_dtype,)
+        dtype = next((kind for kind in allowed if str(kind) == dtype_name), None)
+        checked(name == key and tuple(dims) == shape and dtype is not None, f"invalid tensor {name}")
+        checked(start == offset and length == math.prod(shape) * dtype.itemsize, f"invalid extent for {name}")
+        offset += length
+        checked(offset <= limit, "state exceeds transfer budget")
+        dtypes[key] = dtype
+    checked(offset == manifest["size"], "incomplete transfer extent")
+    return dtypes
+
+
 class HostState:
     """One batch-1 request at a time owns these reusable CPU tensors."""
     def __init__(self, shapes, model_dtype, device, pinned, limit):
@@ -39,38 +69,20 @@ class HostState:
         return digest.hexdigest()
 
     def stage(self, cache):
-        layout, offset = [], 0
+        layout, size, tensors = cache_tensors(cache, self.shapes, self.limit)
         stream = torch.cuda.current_stream(self.device) if self.pinned else None
         try:
-            for key, shape in self.shapes.items():
-                field, layer = key.split(".")
-                source = getattr(cache, field)[int(layer)]
-                checked(tuple(source.shape) == shape, f"invalid producer shape for {key}")
-                length = source.numel() * source.element_size()
-                checked(0 < length <= self.limit - offset, "state exceeds transfer budget")
+            for key, source in tensors.items():
                 self.allocate(key, source.dtype).copy_(source, non_blocking=self.pinned)
-                layout.append((key, str(source.dtype), shape, offset, length))
-                offset += length
         finally:
             # Even a rejected later tensor must let earlier DMA into these slots finish.
             if stream is not None:
                 stream.synchronize()
-        return {"layout": layout, "size": offset, "sha256": self.digest()}
+        return {"layout": layout, "size": size, "sha256": self.digest()}
 
     def prepare(self, manifest):
-        layout = manifest["layout"]
-        checked(len(layout) == len(self.shapes), "incomplete tensor manifest")
-        offset = 0
-        for (key, shape), (name, dtype_name, dims, start, length) in zip(self.shapes.items(), layout):
-            allowed = [self.model_dtype, torch.float32] if key.startswith("recurrent_states.") else [self.model_dtype]
-            dtype = next((kind for kind in allowed if str(kind) == dtype_name), None)
-            checked(name == key and tuple(dims) == shape and dtype is not None, f"invalid tensor {name}")
-            expected = math.prod(shape) * dtype.itemsize
-            checked(start == offset and length == expected, f"invalid extent for {name}")
-            offset += length
-            checked(offset <= self.limit, "state exceeds transfer budget")
+        for key, dtype in validate_layout(manifest, self.shapes, self.model_dtype, self.limit).items():
             self.allocate(key, dtype)
-        checked(offset == manifest["size"], "incomplete transfer extent")
 
 
 def shared_write(state, manifest, owned):
