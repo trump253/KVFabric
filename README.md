@@ -48,6 +48,7 @@ PYTHON
 | M8 | 从每会话 strand、分片 LRU 和 SDK 连接池追到多核扩展、背压及尾延迟。[并发与实测](docs/M8.md) |
 | M9 | 按实际 KV/GDN 恢复成本选择读取或重算，对比原生、固定阈值和默认 L3。[成本调度](docs/M9.md) |
 | M10 | TCP/SHM 批传输、页锁定 Host Tensor、同机双卡及 3090 → 2080 Ti 的直接 P/D。[数据生命周期与实验](docs/M10.md) |
+| M11 | 持久 POSIX 共享池、CUDA 注册与分块流水线、跨机持久 TCP、Storage 大页 PUT 直收与 NUMA。[V2 源码、复现与实测](docs/M11.md) · [开发指南](KVFabric-M11-TransferEngineV2-开发指南.md) |
 
 **学习顺序。** 先运行 `ctest --test-dir build -R 'storage|transport' -V`，在 `test_slow_reader` 中找到谁持有最后一个块句柄，再运行 `ctest --test-dir build -R cluster -V`。沿 M3 的 `Locate → TCP PUT → COMMIT` 解释 Master 在哪个时刻允许另一个客户端读取。最后对照 M4 的模型输出和 M6 的数据路径，区分页传输耗时和首 token 延迟。
 
